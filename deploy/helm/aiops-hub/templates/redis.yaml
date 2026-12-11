@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aiops-hub.fullname" . }}-redis
+  labels:
+    {{- include "aiops-hub.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ include "aiops-hub.fullname" . }}-redis
+  template:
+    metadata:
+      labels:
+        app: {{ include "aiops-hub.fullname" . }}-redis
+    spec:
+      containers:
+        - name: redis
+          image: "{{ .Values.image.redis.repository }}:{{ .Values.image.redis.tag }}"
+          imagePullPolicy: {{ .Values.image.redis.pullPolicy }}
+          ports:
+            - containerPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aiops-hub.fullname" . }}-redis
+spec:
+  selector:
+    app: {{ include "aiops-hub.fullname" . }}-redis
+  ports:
+    - port: 6379
+      targetPort: 6379

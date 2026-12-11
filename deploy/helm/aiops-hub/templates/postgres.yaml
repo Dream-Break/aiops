@@ -1,0 +1,42 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aiops-hub.fullname" . }}-postgres
+  labels:
+    {{- include "aiops-hub.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ include "aiops-hub.fullname" . }}-postgres
+  template:
+    metadata:
+      labels:
+        app: {{ include "aiops-hub.fullname" . }}-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: "{{ .Values.image.postgres.repository }}:{{ .Values.image.postgres.tag }}"
+          imagePullPolicy: {{ .Values.image.postgres.pullPolicy }}
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: {{ include "aiops-hub.fullname" . }}-secrets
+          volumeMounts:
+            - name: pg-data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: pg-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aiops-hub.fullname" . }}-postgres
+spec:
+  selector:
+    app: {{ include "aiops-hub.fullname" . }}-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

@@ -1,0 +1,66 @@
+replicaCount:
+  backend: 1
+  nginx: 2
+
+image:
+  backend:
+    repository: aiops-backend
+    tag: "v1.0.0"
+    pullPolicy: IfNotPresent
+  nginx:
+    repository: aiops-nginx
+    tag: "v1.0.0"
+    pullPolicy: IfNotPresent
+  postgres:
+    repository: pgvector/pgvector
+    tag: "pg16"
+    pullPolicy: IfNotPresent
+  redis:
+    repository: redis
+    tag: "7-alpine"
+    pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: nginx
+  host: aiops.internal
+  tls: []
+
+secrets:
+  postgresDb: aiops
+  postgresUser: aiops
+  postgresPassword: "CHANGE_ME_STRONG_PG_PASSWORD"
+  jwtSecretKey: "CHANGE_ME_STRONG_JWT_SECRET_32_CHARS"
+  vaultMasterKey: "CHANGE_ME_STRONG_VAULT_KEY_32_CHARS"
+  adminInitPassword: "Admin!2026"
+
+config:
+  corsOrigins: "https://aiops.internal"
+  enableApiDocs: "false"
+  enableDemoSeed: "false"
+
+persistence:
+  postgres:
+    size: 20Gi
+  redis:
+    size: 2Gi
+
+resources:
+  backend:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1024Mi
+  nginx:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi

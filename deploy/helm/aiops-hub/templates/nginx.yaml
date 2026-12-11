@@ -1,0 +1,42 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aiops-hub.fullname" . }}-nginx
+  labels:
+    {{- include "aiops-hub.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount.nginx }}
+  selector:
+    matchLabels:
+      app: {{ include "aiops-hub.fullname" . }}-nginx
+  template:
+    metadata:
+      labels:
+        app: {{ include "aiops-hub.fullname" . }}-nginx
+    spec:
+      containers:
+        - name: nginx
+          image: "{{ .Values.image.nginx.repository }}:{{ .Values.image.nginx.tag }}"
+          imagePullPolicy: {{ .Values.image.nginx.pullPolicy }}
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 80
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources.nginx | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aiops-hub.fullname" . }}-nginx
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    app: {{ include "aiops-hub.fullname" . }}-nginx
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: 80

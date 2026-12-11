@@ -1,0 +1,5 @@
+AI Ops Hub V1.0 has been deployed!
+Check status:
+  kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+Service endpoint:
+  {{ include "aiops-hub.fullname" . }}-nginx:{{ .Values.service.port }}

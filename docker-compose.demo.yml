@@ -1,0 +1,51 @@
+services:
+  backend:
+    environment:
+      ENABLE_DEMO_SEED: "true"
+      DEMO_SSH_USER: ${DEMO_SSH_USER:-opsadmin}
+      DEMO_SSH_PASSWORD: ${DEMO_SSH_PASSWORD:-OpsDemo!2026}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      target-dev-01:
+        condition: service_healthy
+      target-prd-01:
+        condition: service_healthy
+
+  target-dev-01:
+    image: ${SANDBOX_IMAGE:-aiops-sandbox-host:v1.0.0}
+    build:
+      context: ./deploy/sandbox-host
+      dockerfile: Dockerfile
+      args:
+        UBUNTU_IMAGE: ${UBUNTU_IMAGE:-ubuntu:24.04}
+    container_name: aiops-target-dev-01
+    hostname: target-dev-01
+    restart: unless-stopped
+    environment:
+      ENV_TAG: DEV
+      SSH_USER: ${DEMO_SSH_USER:-opsadmin}
+      SSH_PASSWORD: ${DEMO_SSH_PASSWORD:-OpsDemo!2026}
+    networks:
+      - aiops-net
+    mem_limit: 128m
+
+  target-prd-01:
+    image: ${SANDBOX_IMAGE:-aiops-sandbox-host:v1.0.0}
+    build:
+      context: ./deploy/sandbox-host
+      dockerfile: Dockerfile
+      args:
+        UBUNTU_IMAGE: ${UBUNTU_IMAGE:-ubuntu:24.04}
+    container_name: aiops-target-prd-01
+    hostname: target-prd-01
+    restart: unless-stopped
+    environment:
+      ENV_TAG: PRD
+      SSH_USER: ${DEMO_SSH_USER:-opsadmin}
+      SSH_PASSWORD: ${DEMO_SSH_PASSWORD:-OpsDemo!2026}
+    networks:
+      - aiops-net
+    mem_limit: 128m
