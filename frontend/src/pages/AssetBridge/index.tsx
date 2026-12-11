@@ -332,8 +332,13 @@ export const AssetBridgePage: React.FC = () => {
             cancelText="取消"
             disabled={!isAdmin}
             onConfirm={async () => {
-              await assetBridgeApi.deletePipeline(r.id);
-              await loadAll();
+              try {
+                await assetBridgeApi.deletePipeline(r.id);
+                message.success("同步管道已删除");
+                await loadAll();
+              } catch (err) {
+                message.error(getErrorMessage(err, "删除同步管道失败"));
+              }
             }}
           >
             <Button type="link" size="small" danger icon={<DeleteOutlined />} disabled={!isAdmin} />

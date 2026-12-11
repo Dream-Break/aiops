@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ExportOutlined, FileSearchOutlined, SearchOutlined, WarningOutlined } from "@ant-design/icons";
 import { Alert, App, Button, Card, Col, Input, Row, Select, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
@@ -28,6 +28,7 @@ export const LogsPage: React.FC = () => {
   const [minutes, setMinutes] = useState(60);
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<LogSearchResponse | null>(null);
+  const [selectedBucket, setSelectedBucket] = useState<string | null>(null);
 
   const loadLogs = useCallback(
     async (cid?: string, overrideLevel?: string) => {
@@ -64,46 +65,74 @@ export const LogsPage: React.FC = () => {
     void loadLogs();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const buckets = data?.buckets ?? [];
-  const histogramOption = {
-    tooltip: { trigger: "axis" as const, axisPointer: { type: "shadow" as const } },
-    legend: { data: ["ERROR", "WARN", "INFO"], bottom: 0, textStyle: { fontSize: 11 } },
-    grid: { left: 36, right: 16, top: 16, bottom: 44 },
-    xAxis: {
-      type: "category" as const,
-      data: buckets.map((b) => b.label),
-      axisLabel: { color: "#475569", fontSize: 11 },
+  const histogramOption = useMemo(() => {
+    const buckets = data?.buckets ?? [];
+    return {
+      tooltip: { trigger: "axis" as const, axisPointer: { type: "shadow" as const } },
+      legend: { data: ["ERROR", "WARN", "INFO"], bottom: 0, textStyle: { fontSize: 11 } },
+      grid: { left: 36, right: 16, top: 16, bottom: 44 },
+      xAxis: {
+        type: "category" as const,
+        data: buckets.map((b) => b.label),
+        axisLabel: { color: "#475569", fontSize: 11 },
+      },
+      yAxis: { type: "value" as const, minInterval: 1, splitLine: { lineStyle: { color: "#f1f5f9" } } },
+      series: [
+        {
+          name: "ERROR",
+          type: "bar" as const,
+          stack: "logs",
+          barWidth: 26,
+          itemStyle: { color: "#ef4444" },
+          data: buckets.map((b) => b.error ?? b.errors ?? 0),
+        },
+        {
+          name: "WARN",
+          type: "bar" as const,
+          stack: "logs",
+          barWidth: 26,
+          itemStyle: { color: "#f59e0b" },
+          data: buckets.map((b) => b.warn ?? Math.max(0, Math.round((b.total - (b.errors ?? 0)) * 0.4))),
+        },
+        {
+          name: "INFO",
+          type: "bar" as const,
+          stack: "logs",
+          barWidth: 26,
+          itemStyle: { color: "#3b82f6", borderRadius: [4, 4, 0, 0] },
+          data: buckets.map((b) =>
+            b.info ?? Math.max(0, b.total - (b.errors ?? 0) - Math.round((b.total - (b.errors ?? 0)) * 0.4)),
+          ),
+        },
+      ],
+    };
+  }, [data?.buckets]);
+
+  const handleBarClick = useCallback(
+    (p: { seriesName?: string; name?: string }) => {
+      const targetLvl =
+        p.seriesName === "ERROR" || p.seriesName === "WARN" || p.seriesName === "INFO"
+          ? p.seriesName
+          : "ERROR";
+      setLevel(targetLvl);
+      if (p.name) {
+        setSelectedBucket(p.name);
+      }
+      void loadLogs(undefined, targetLvl);
     },
-    yAxis: { type: "value" as const, minInterval: 1, splitLine: { lineStyle: { color: "#f1f5f9" } } },
-    series: [
-      {
-        name: "ERROR",
-        type: "bar" as const,
-        stack: "logs",
-        barWidth: 26,
-        itemStyle: { color: "#ef4444" },
-        data: buckets.map((b) => b.error ?? b.errors ?? 0),
-      },
-      {
-        name: "WARN",
-        type: "bar" as const,
-        stack: "logs",
-        barWidth: 26,
-        itemStyle: { color: "#f59e0b" },
-        data: buckets.map((b) => b.warn ?? Math.max(0, Math.round((b.total - (b.errors ?? 0)) * 0.4))),
-      },
-      {
-        name: "INFO",
-        type: "bar" as const,
-        stack: "logs",
-        barWidth: 26,
-        itemStyle: { color: "#3b82f6", borderRadius: [4, 4, 0, 0] },
-        data: buckets.map((b) =>
-          b.info ?? Math.max(0, b.total - (b.errors ?? 0) - Math.round((b.total - (b.errors ?? 0)) * 0.4)),
-        ),
-      },
-    ],
-  };
+    [loadLogs],
+  );
+
+  const displayedHits = useMemo(() => {
+    const allHits = data?.hits ?? [];
+    if (!selectedBucket) return allHits;
+    const prefix = selectedBucket.replace("...", "").trim();
+    const matched = allHits.filter((h) => {
+      const ts = h.timestamp ? dayjs(String(h.timestamp)).format("HH:mm") : "";
+      return ts.startsWith(prefix.slice(0, 4)) || ts.includes(prefix);
+    });
+    return matched.length > 0 ? matched : allHits;
+  }, [data?.hits, selectedBucket]);
 
   const columns: ColumnsType<Record<string, unknown>> = [
     {
@@ -256,19 +285,19 @@ export const LogsPage: React.FC = () => {
       {/* Histogram + Error Patterns */}
       <Row gutter={[16, 16]}>
         <Col xs={24} md={12}>
-          <Card className="ops-card" size="small" title="交互式时间分桶直方图（点击柱条聚焦筛选）">
-            <OpsChart
-              option={histogramOption}
-              height={185}
-              onBarClick={(p) => {
-                const targetLvl =
-                  p.seriesName === "ERROR" || p.seriesName === "WARN" || p.seriesName === "INFO"
-                    ? p.seriesName
-                    : "ERROR";
-                setLevel(targetLvl);
-                void loadLogs(undefined, targetLvl);
-              }}
-            />
+          <Card
+            className="ops-card"
+            size="small"
+            title="交互式时间分桶直方图（点击柱条聚焦筛选）"
+            extra={
+              selectedBucket && (
+                <Tag color="blue" closable onClose={() => setSelectedBucket(null)}>
+                  时间桶：{selectedBucket}
+                </Tag>
+              )
+            }
+          >
+            <OpsChart option={histogramOption} height={185} onBarClick={handleBarClick} />
           </Card>
         </Col>
         <Col xs={24} md={12}>
@@ -311,11 +340,14 @@ export const LogsPage: React.FC = () => {
       </Row>
 
       {/* Log Hits Table */}
-      <Card className="ops-card" title={`日志检索结果（${data?.total ?? 0} 条）`}>
+      <Card
+        className="ops-card"
+        title={`日志检索结果（${displayedHits.length} / ${data?.total ?? 0} 条）`}
+      >
         <Table
           rowKey={(r, idx) => String(r.id ?? idx)}
           columns={columns}
-          dataSource={data?.hits ?? []}
+          dataSource={displayedHits}
           loading={loading}
           scroll={{ x: 1120 }}
           pagination={{ pageSize: 15, showSizeChanger: false }}

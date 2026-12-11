@@ -171,14 +171,21 @@ export const CopilotChatPanel: React.FC<CopilotChatPanelProps> = ({
   };
 
   const handleCardAction = (card: CopilotActionCard) => {
+    const hostIdsParam =
+      card.target_host_ids && card.target_host_ids.length > 0
+        ? card.target_host_ids.join(",")
+        : "";
     if (card.card_type === "RUN_PUBLISHED_WORKFLOW" && card.workflow_id) {
-      navigate(`/workflows?workflowId=${encodeURIComponent(card.workflow_id)}`);
+      const qs = new URLSearchParams({ workflowId: card.workflow_id, autoOpen: "1" });
+      if (hostIdsParam) qs.set("hostIds", hostIdsParam);
+      navigate(`/workflows?${qs.toString()}`);
       onNavigateDone?.();
       return;
     }
     if (card.card_type === "RUN_PUBLISHED_SCRIPT" && card.asset_id) {
       const qs = new URLSearchParams({ launchAssetId: card.asset_id });
       if (card.version_id) qs.set("versionId", card.version_id);
+      if (hostIdsParam) qs.set("hostIds", hostIdsParam);
       navigate(`/executions?${qs.toString()}`);
       onNavigateDone?.();
       return;
@@ -189,7 +196,8 @@ export const CopilotChatPanel: React.FC<CopilotChatPanelProps> = ({
         lang: card.draft_payload.language || "bash",
         mode: card.draft_payload.access_mode || "write_change",
       });
-      if (card.draft_payload.host_id) qs.set("hostId", card.draft_payload.host_id);
+      const targetHost = card.draft_payload.host_id || card.target_host_ids?.[0];
+      if (targetHost) qs.set("hostId", targetHost);
       navigate(`/scripts?${qs.toString()}`);
       onNavigateDone?.();
     }
@@ -251,8 +259,11 @@ export const CopilotChatPanel: React.FC<CopilotChatPanelProps> = ({
         }}
       >
         {loading ? (
-          <div style={{ display: "flex", justifyContent: "center", paddingTop: 48 }}>
-            <Spin tip="正在加载排障对话..." />
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, paddingTop: 48 }}>
+            <Spin />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              正在加载排障对话...
+            </Text>
           </div>
         ) : messages.length === 0 ? (
           <div style={{ padding: "24px 8px", textAlign: "center" }}>

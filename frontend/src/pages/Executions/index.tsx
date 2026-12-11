@@ -57,6 +57,67 @@ import type {
 
 const { Text } = Typography;
 
+const MAX_TERMINAL_LINES = 5000;
+
+const ANSI_FG_COLORS: Record<number, string> = {
+  30: "#64748b",
+  31: "#f87171",
+  32: "#4ade80",
+  33: "#facc15",
+  34: "#60a5fa",
+  35: "#c084fc",
+  36: "#22d3ee",
+  37: "#f1f5f9",
+  90: "#94a3b8",
+  91: "#fca5a5",
+  92: "#86efac",
+  93: "#fde047",
+  94: "#93c5fd",
+  95: "#d8b4fe",
+  96: "#67e8f9",
+  97: "#ffffff",
+};
+
+function renderAnsiLine(raw: string): React.ReactNode {
+  // eslint-disable-next-line no-control-regex
+  const cleaned = raw.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?]*[A-LN-Za-z~]/g, "");
+  // eslint-disable-next-line no-control-regex
+  const parts = cleaned.split(/(\x1b\[[0-9;]*m)/g);
+  if (parts.length === 1) return cleaned;
+  let color: string | undefined;
+  let bold = false;
+  return parts.map((seg, i) => {
+    if (!seg) return null;
+    if (seg.startsWith("\x1b[") && seg.endsWith("m")) {
+      const codes = seg
+        .slice(2, -1)
+        .split(";")
+        .map((c) => Number(c || 0));
+      for (const code of codes) {
+        if (code === 0) {
+          color = undefined;
+          bold = false;
+        } else if (code === 1) {
+          bold = true;
+        } else if (code === 22) {
+          bold = false;
+        } else if (code === 39) {
+          color = undefined;
+        } else if (ANSI_FG_COLORS[code]) {
+          color = ANSI_FG_COLORS[code];
+        }
+      }
+      return null;
+    }
+    if (!color && !bold) return <React.Fragment key={i}>{seg}</React.Fragment>;
+    return (
+      <span key={i} style={{ color, fontWeight: bold ? 700 : undefined }}>
+        {seg}
+      </span>
+    );
+  });
+}
+
 const EXEC_STATUS_META: Record<ExecutionStatus, { label: string; color: string }> = {
   PENDING: { label: "排队中", color: "default" },
   WAITING_APPROVAL: { label: "待人工确认", color: "gold" },
@@ -112,7 +173,24 @@ export const ExecutionsPage: React.FC = () => {
   const [analyzingFailure, setAnalyzingFailure] = useState(false);
   const [failureAnalysis, setFailureAnalysis] = useState<ExecutionFailureAnalysis | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const openSeqRef = useRef(0);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const closeWsQuietly = useCallback(() => {
+    if (wsRef.current) {
+      try {
+        wsRef.current.onopen = null;
+        wsRef.current.onmessage = null;
+        wsRef.current.onclose = null;
+        wsRef.current.onerror = null;
+        wsRef.current.close();
+      } catch {
+        // ignore
+      }
+      wsRef.current = null;
+    }
+    setWsConnected(false);
+  }, []);
 
   const loadExecutions = useCallback(async () => {
     setLoading(true);
@@ -153,14 +231,12 @@ export const ExecutionsPage: React.FC = () => {
 
   const openTerminal = useCallback(
     async (execId: string) => {
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
-      setWsConnected(false);
+      const seq = ++openSeqRef.current;
+      closeWsQuietly();
       setTerminalLogs({});
       try {
         const detail = await executionsApi.get(execId);
+        if (seq !== openSeqRef.current) return;
         setActiveExec(detail);
         setFailureAnalysis(detail.ai_failure_analysis ?? null);
         const initialLogs: Record<string, TerminalLine[]> = {};
@@ -175,7 +251,7 @@ export const ExecutionsPage: React.FC = () => {
           if (t.error_message && !t.stderr_log) {
             lines.push({ stream: "stderr", line: t.error_message });
           }
-          initialLogs[t.id] = lines;
+          initialLogs[t.id] = lines.slice(-MAX_TERMINAL_LINES);
         }
         setTerminalLogs(initialLogs);
         if (detail.host_tasks.length > 0) {
@@ -186,14 +262,20 @@ export const ExecutionsPage: React.FC = () => {
         const isLive = ["PENDING", "RUNNING", "WAITING_APPROVAL"].includes(detail.status);
         if (isLive) {
           const { ticket } = await executionsApi.createWsTicket(execId);
+          if (seq !== openSeqRef.current) return;
           const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
           const wsUrl = `${proto}//${window.location.host}/ws/v1/executions/${execId}?ticket=${encodeURIComponent(ticket)}`;
           const ws = new WebSocket(wsUrl);
           wsRef.current = ws;
 
-          ws.onopen = () => setWsConnected(true);
-          ws.onclose = () => setWsConnected(false);
+          ws.onopen = () => {
+            if (seq === openSeqRef.current) setWsConnected(true);
+          };
+          ws.onclose = () => {
+            if (seq === openSeqRef.current) setWsConnected(false);
+          };
           ws.onmessage = (evt) => {
+            if (seq !== openSeqRef.current) return;
             try {
               const payload = JSON.parse(evt.data);
               if (payload.type === "snapshot") {
@@ -210,7 +292,7 @@ export const ExecutionsPage: React.FC = () => {
                       .split("\n")
                       .forEach((l: string) => arr.push({ stream: "stderr", line: l }));
                   }
-                  snapLogs[t.task_id] = arr;
+                  snapLogs[t.task_id] = arr.slice(-MAX_TERMINAL_LINES);
                 }
                 setTerminalLogs(snapLogs);
                 setActiveExec((prev) =>
@@ -218,19 +300,28 @@ export const ExecutionsPage: React.FC = () => {
                 );
               } else if (payload.type === "log") {
                 const tid = String(payload.task_id);
-                setTerminalLogs((prev) => ({
-                  ...prev,
-                  [tid]: [
+                setTerminalLogs((prev) => {
+                  const next: TerminalLine[] = [
                     ...(prev[tid] ?? []),
-                    { stream: payload.stream === "stderr" ? "stderr" : "stdout", line: payload.line, ts: payload.ts },
-                  ],
-                }));
+                    {
+                      stream: payload.stream === "stderr" ? "stderr" : "stdout",
+                      line: String(payload.line ?? ""),
+                      ts: payload.ts,
+                    },
+                  ];
+                  return {
+                    ...prev,
+                    [tid]: next.length > MAX_TERMINAL_LINES ? next.slice(-MAX_TERMINAL_LINES) : next,
+                  };
+                });
               } else if (payload.type === "host_status") {
                 setActiveExec((prev) => {
                   if (!prev) return prev;
                   const exists = prev.host_tasks.some((t) => t.id === payload.task_id);
                   if (!exists) {
-                    void executionsApi.get(execId).then(setActiveExec);
+                    void executionsApi.get(execId).then((fresh) => {
+                      if (seq === openSeqRef.current) setActiveExec(fresh);
+                    });
                     return prev;
                   }
                   return {
@@ -254,8 +345,10 @@ export const ExecutionsPage: React.FC = () => {
                 );
               } else if (payload.type === "execution_finished") {
                 void executionsApi.get(execId).then((fresh) => {
-                  setActiveExec(fresh);
-                  void loadExecutions();
+                  if (seq === openSeqRef.current) {
+                    setActiveExec(fresh);
+                    void loadExecutions();
+                  }
                 });
               }
             } catch {
@@ -264,17 +357,20 @@ export const ExecutionsPage: React.FC = () => {
           };
         }
       } catch (err) {
-        message.error(getErrorMessage(err, "打开实时终端失败"));
+        if (seq === openSeqRef.current) {
+          message.error(getErrorMessage(err, "打开实时终端失败"));
+        }
       }
     },
-    [message, loadExecutions],
+    [message, loadExecutions, closeWsQuietly],
   );
 
-  // Support deep links: /executions?executionId=... or /executions?launchAssetId=...&versionId=... or /executions?hostId=...
+  // Support deep links: /executions?executionId=... or /executions?launchAssetId=...&versionId=...&hostIds=... or /executions?hostId=...
   useEffect(() => {
     const execId = searchParams.get("executionId");
     const launchAssetId = searchParams.get("launchAssetId");
     const versionId = searchParams.get("versionId");
+    const hostIdsRaw = searchParams.get("hostIds");
     const hostId = searchParams.get("hostId");
     if (execId) {
       void openTerminal(execId);
@@ -286,10 +382,15 @@ export const ExecutionsPage: React.FC = () => {
         setSelectedScriptDetail(detail);
         const ver = detail.versions.find((v) => v.id === versionId) ?? detail.versions[0] ?? null;
         setSelectedVersion(ver);
+        const preHosts = (hostIdsRaw || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
         launchForm.resetFields();
         launchForm.setFieldsValue({
           script_asset_id: detail.id,
           script_version_id: ver?.id,
+          host_ids: preHosts.length ? preHosts : undefined,
           timeout_sec: 120,
           confirm_high_risk: false,
         });
@@ -323,9 +424,10 @@ export const ExecutionsPage: React.FC = () => {
 
   useEffect(() => {
     return () => {
-      if (wsRef.current) wsRef.current.close();
+      openSeqRef.current += 1;
+      closeWsQuietly();
     };
-  }, []);
+  }, [closeWsQuietly]);
 
   const selectedHosts = useMemo(
     () => hosts.filter((h) => watchedHostIds.includes(h.id)),
@@ -873,10 +975,8 @@ export const ExecutionsPage: React.FC = () => {
         open={Boolean(activeExec)}
         width={960}
         onClose={() => {
-          if (wsRef.current) {
-            wsRef.current.close();
-            wsRef.current = null;
-          }
+          openSeqRef.current += 1;
+          closeWsQuietly();
           setActiveExec(null);
         }}
         extra={
@@ -1197,7 +1297,7 @@ export const ExecutionsPage: React.FC = () => {
                               <span style={{ color: "#475569", userSelect: "none", minWidth: 30, textAlign: "right" }}>
                                 {idx + 1}
                               </span>
-                              <span>{item.line}</span>
+                              <span>{renderAnsiLine(item.line)}</span>
                             </div>
                           ))
                         )}

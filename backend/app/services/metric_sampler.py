@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -17,19 +18,25 @@ from app.services.executor.local_vault import CredentialResolutionError
 
 logger = logging.getLogger("aiops.metric_sampler")
 
-# Single-line strictly read-only Linux metric probe reading /proc + df
+# Track consecutive sampling failures per host (2+ -> OFFLINE) & previous network counters for KB/s delta
+_consecutive_failures: dict[str, int] = {}
+_prev_net_counters: dict[str, tuple[float, float, float]] = {}
+
+# Single-line strictly read-only Linux metric probe reading /proc + df (LC_ALL=C prevents locale decimal commas)
 LINUX_METRIC_SAMPLE_CMD = (
+    "LC_ALL=C sh -c '"
     "read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat; "
     "sleep 0.2; "
     "read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat; "
     "tot=$(( (u2+n2+s2+i2+w2+q2+sq2) - (u1+n1+s1+i1+w1+q1+sq1) )); "
     "idle=$(( (i2+w2) - (i1+w1) )); "
-    "cpu=$(awk -v t=\"$tot\" -v id=\"$idle\" 'BEGIN{if(t>0) printf \"%.1f\", (t-id)*100/t; else print \"0.0\"}'); "
-    "mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END{avail=(a>0?a:f); if(t>0) printf \"%.1f\", (t-avail)*100/t; else print \"0.0\"}' /proc/meminfo); "
-    "disk=$(df -P / | awk 'NR==2{gsub(/%/,\"\",$5); print $5}'); "
-    "load=$(awk '{print $1}' /proc/loadavg); "
-    "net=$(awk -F: 'NR>2 && $1 !~ /lo/{split($2,a,\" \"); rx+=a[1]; tx+=a[9]} END{printf \"%.1f %.1f\", rx/1024, tx/1024}' /proc/net/dev); "
+    "cpu=$(awk -v t=\"$tot\" -v id=\"$idle\" '\''BEGIN{if(t>0) printf \"%.1f\", (t-id)*100/t; else print \"0.0\"}'\''); "
+    "mem=$(awk '\''/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END{avail=(a>0?a:f); if(t>0) printf \"%.1f\", (t-avail)*100/t; else print \"0.0\"}'\'' /proc/meminfo); "
+    "disk=$(df -P / | awk '\''NR==2{gsub(/%/,\"\",$5); print $5}'\''); "
+    "load=$(awk '\''{print $1}'\'' /proc/loadavg); "
+    "net=$(awk -F: '\''NR>2 && $1 !~ /lo/{split($2,a,\" \"); rx+=a[1]; tx+=a[9]} END{printf \"%.1f %.1f\", rx/1024, tx/1024}'\'' /proc/net/dev); "
     "echo \"CPU=${cpu} MEM=${mem} DISK=${disk} LOAD=${load} NET=${net}\""
+    "'"
 )
 
 _METRIC_LINE_RE = re.compile(
@@ -91,34 +98,66 @@ async def sample_single_host(
         except CredentialResolutionError:
             return None
 
+    hid_str = str(host_id)
     ssh_exec = SSHExecutor(connect_timeout_sec=5)
+    parsed: dict[str, float] | None = None
     try:
         connect_kwargs = ssh_exec._build_connect_kwargs(target, cred)
         async with asyncio.timeout(8):
             async with asyncssh.connect(**connect_kwargs) as conn:
                 proc = await conn.run(LINUX_METRIC_SAMPLE_CMD, check=False, timeout=6)
                 parsed = parse_linux_metric_output(proc.stdout or "")
-                if parsed is None:
-                    return None
     except Exception as exc:
         logger.debug("Metric sample skipped for %s (%s)", target.hostname, type(exc).__name__)
-        return None
+        parsed = None
 
     now = datetime.now(timezone.utc)
+    if parsed is None:
+        fails = _consecutive_failures.get(hid_str, 0) + 1
+        _consecutive_failures[hid_str] = fails
+        if fails >= 2:
+            async with session_factory() as db:
+                host_row = (await db.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
+                if host_row is not None and host_row.status != HostStatus.OFFLINE.value:
+                    host_row.status = HostStatus.OFFLINE.value
+                    host_row.last_checked_at = now
+                    host_row.last_check_message = "指标采样连续失联，已自动标记离线"
+                    await db.commit()
+        return None
+
+    _consecutive_failures[hid_str] = 0
+
+    # Convert cumulative /proc/net/dev KB counters into real delta KB/s rates
+    raw_rx = parsed.get("net_rx_kb")
+    raw_tx = parsed.get("net_tx_kb")
+    rate_rx: float | None = None
+    rate_tx: float | None = None
+    if raw_rx is not None and raw_tx is not None:
+        mono_now = time.monotonic()
+        prev = _prev_net_counters.get(hid_str)
+        _prev_net_counters[hid_str] = (mono_now, raw_rx, raw_tx)
+        if prev is not None and 0 < (mono_now - prev[0]) <= 300.0 and raw_rx >= prev[1] and raw_tx >= prev[2]:
+            dt = mono_now - prev[0]
+            rate_rx = round((raw_rx - prev[1]) / dt, 2)
+            rate_tx = round((raw_tx - prev[2]) / dt, 2)
+        else:
+            rate_rx = 0.0
+            rate_tx = 0.0
+
     sample = HostMetricSample(
         host_id=host_id,
         cpu_pct=parsed["cpu_pct"],
         mem_pct=parsed["mem_pct"],
         disk_pct=parsed["disk_pct"],
         load_1m=parsed["load_1m"],
-        net_rx_kb=parsed.get("net_rx_kb"),
-        net_tx_kb=parsed.get("net_tx_kb"),
+        net_rx_kb=rate_rx,
+        net_tx_kb=rate_tx,
         sampled_at=now,
     )
     async with session_factory() as db:
         db.add(sample)
         host_row = (await db.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
-        if host_row is not None and host_row.status == HostStatus.UNKNOWN.value:
+        if host_row is not None and host_row.status in (HostStatus.UNKNOWN.value, HostStatus.OFFLINE.value):
             host_row.status = HostStatus.ONLINE.value
             host_row.last_checked_at = now
             host_row.last_check_message = "指标采样器连通成功"
@@ -149,7 +188,6 @@ async def sample_all_eligible_hosts(
                     select(Host.id).where(
                         Host.os_family == OsFamily.LINUX.value,
                         Host.credential_id.is_not(None),
-                        Host.status != HostStatus.OFFLINE.value,
                     )
                 )
             )

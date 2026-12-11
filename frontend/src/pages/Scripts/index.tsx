@@ -93,7 +93,7 @@ const STATUS_STEP_INDEX: Record<ScriptStatus, number> = {
 export const ScriptsPage: React.FC = () => {
   const { user, canOperate, isAdmin } = useAuth();
   const canReview = user?.role === "reviewer" || user?.role === "admin";
-  const { message, notification } = App.useApp();
+  const { message, notification, modal } = App.useApp();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -213,9 +213,17 @@ export const ScriptsPage: React.FC = () => {
     if (!assetDetail || !selectedVersion) return;
     try {
       const vals = await sandboxForm.validateFields();
+      const inputParams: Record<string, unknown> = {};
+      for (const p of selectedVersion.params_schema?.parameters ?? []) {
+        const raw = vals[`param_${p.name}`];
+        if (raw !== undefined && raw !== "") {
+          inputParams[p.name] = raw;
+        }
+      }
       setSandboxRunning(true);
       const ex = await scriptsApi.devSandboxRun(assetDetail.id, selectedVersion.id, {
         host_ids: vals.host_ids,
+        input_params: inputParams,
         confirm_high_risk: Boolean(vals.confirm_high_risk),
       });
       message.success(`DEV 沙箱快跑已触发（ID: ${ex.id.slice(0, 8)}），正在跳转实时终端`);
@@ -336,16 +344,36 @@ export const ScriptsPage: React.FC = () => {
     }
   }, [searchParams, setSearchParams, canOperate, aiForm]);
 
+  const confirmDiscardIfDirty = (onProceed: () => void) => {
+    if (!dirty) {
+      onProceed();
+      return;
+    }
+    modal.confirm({
+      title: "当前草稿存在未保存修改",
+      content: "切换脚本或版本将丢弃未保存的编辑内容，确认继续？",
+      okText: "丢弃并切换",
+      okButtonProps: { danger: true },
+      cancelText: "留在当前",
+      onOk: () => {
+        setDirty(false);
+        onProceed();
+      },
+    });
+  };
+
   const handleSelectVersion = (verId: string) => {
-    if (!assetDetail) return;
+    if (!assetDetail || verId === selectedVersionId) return;
     const ver = assetDetail.versions.find((v) => v.id === verId);
     if (!ver) return;
-    setSelectedVersionId(ver.id);
-    setEditorContent(ver.content);
-    setEditorRollback(ver.rollback_content ?? "");
-    setEditorParams(ver.params_schema?.parameters ?? []);
-    setLiveScan(ver.static_scan_result ?? null);
-    setDirty(false);
+    confirmDiscardIfDirty(() => {
+      setSelectedVersionId(ver.id);
+      setEditorContent(ver.content);
+      setEditorRollback(ver.rollback_content ?? "");
+      setEditorParams(ver.params_schema?.parameters ?? []);
+      setLiveScan(ver.static_scan_result ?? null);
+      setDirty(false);
+    });
   };
 
   const handleSaveDraft = async (): Promise<ScriptVersion | null> => {
@@ -825,7 +853,10 @@ export const ScriptsPage: React.FC = () => {
                 return (
                   <div
                     key={asset.id}
-                    onClick={() => setSelectedAssetId(asset.id)}
+                    onClick={() => {
+                      if (asset.id === selectedAssetId) return;
+                      confirmDiscardIfDirty(() => setSelectedAssetId(asset.id));
+                    }}
                     style={{
                       padding: "10px 10px",
                       borderRadius: 8,
@@ -1990,6 +2021,30 @@ export const ScriptsPage: React.FC = () => {
                 }))}
             />
           </Form.Item>
+          {(selectedVersion?.params_schema?.parameters?.length ?? 0) > 0 && (
+            <Card size="small" title="沙箱运行参数" style={{ marginBottom: 12 }}>
+              {selectedVersion?.params_schema?.parameters?.map((p) => (
+                <Form.Item
+                  key={p.name}
+                  name={`param_${p.name}`}
+                  label={
+                    <Space size={6}>
+                      <span className="mono-text font-semibold">{p.name}</span>
+                      <Tag>{p.type}</Tag>
+                    </Space>
+                  }
+                  initialValue={p.default ?? undefined}
+                  rules={p.required ? [{ required: true, message: `请填写参数 ${p.name}` }] : []}
+                >
+                  {p.secret || p.type === "secret" ? (
+                    <Input.Password placeholder="敏感参数" />
+                  ) : (
+                    <Input placeholder={p.default ? `默认：${p.default}` : `请输入 ${p.name}`} />
+                  )}
+                </Form.Item>
+              ))}
+            </Card>
+          )}
           <Form.Item name="confirm_high_risk" label="若脚本含 CONFIRM 敏感指令则强制确认" valuePropName="checked">
             <Switch />
           </Form.Item>

@@ -62,7 +62,7 @@ export const MonacoScriptEditor: React.FC<MonacoScriptEditorProps> = ({
     if (editorRef.current) {
       applyMarkers(editorRef.current, findings);
     }
-  }, [findings, value]);
+  }, [findings]);
 
   return (
     <div

@@ -231,8 +231,12 @@ export const SchedulesPage: React.FC = () => {
           checked={en}
           disabled={!canOperate}
           onChange={async () => {
-            await schedulesApi.toggle(r.id);
-            await loadAll();
+            try {
+              await schedulesApi.toggle(r.id);
+              await loadAll();
+            } catch (err) {
+              message.error(getErrorMessage(err, "切换定时任务状态失败"));
+            }
           }}
         />
       ),
@@ -259,9 +263,13 @@ export const SchedulesPage: React.FC = () => {
             cancelText="取消"
             disabled={!canOperate}
             onConfirm={async () => {
-              await schedulesApi.remove(r.id);
-              message.success("已删除定时任务");
-              await loadAll();
+              try {
+                await schedulesApi.remove(r.id);
+                message.success("已删除定时任务");
+                await loadAll();
+              } catch (err) {
+                message.error(getErrorMessage(err, "删除定时任务失败"));
+              }
             }}
           >
             <Button type="link" size="small" danger icon={<DeleteOutlined />} disabled={!canOperate}>

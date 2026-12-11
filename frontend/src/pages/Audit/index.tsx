@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   AuditOutlined,
+  CodeOutlined,
   EyeOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
@@ -11,6 +12,7 @@ import {
 import {
   Alert,
   App,
+  Badge,
   Button,
   Card,
   Col,
@@ -22,16 +24,17 @@ import {
   Select,
   Space,
   Table,
+  Tabs,
   Tag,
   Typography,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import dayjs from "dayjs";
 import { getErrorMessage } from "../../api/client";
-import { auditApi } from "../../api/endpoints";
+import { auditApi, terminalApi } from "../../api/endpoints";
 import { EnvBadge } from "../../components/EnvBadge";
 import { useAuth } from "../../contexts/AuthContext";
-import type { AuditLogItem, AuditStats, EnvTag } from "../../types/api";
+import type { AuditLogItem, AuditStats, EnvTag, TerminalSession } from "../../types/api";
 
 const { Text } = Typography;
 
@@ -55,9 +58,22 @@ export const AuditPage: React.FC = () => {
   const [riskFilter, setRiskFilter] = useState<string | undefined>(undefined);
   const [envFilter, setEnvFilter] = useState<EnvTag | undefined>(undefined);
   const [q, setQ] = useState("");
+  const [debouncedQ, setDebouncedQ] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [selectedLog, setSelectedLog] = useState<AuditLogItem | null>(null);
+
+  // WebSSH Session Audit & Replay state
+  const [termSessions, setTermSessions] = useState<TerminalSession[]>([]);
+  const [termLoading, setTermLoading] = useState(false);
+  const [replaySession, setReplaySession] = useState<TerminalSession | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQ(q.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [q]);
 
   const loadData = useCallback(async () => {
     if (!canViewAudit) return;
@@ -68,7 +84,7 @@ export const AuditPage: React.FC = () => {
         auditApi.list({
           risk_level: riskFilter,
           env_tag: envFilter,
-          q: q.trim() || undefined,
+          q: debouncedQ || undefined,
           page,
           page_size: pageSize,
         }),
@@ -81,11 +97,27 @@ export const AuditPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [canViewAudit, riskFilter, envFilter, q, page, pageSize, message]);
+  }, [canViewAudit, riskFilter, envFilter, debouncedQ, page, pageSize, message]);
+
+  const loadTerminalSessions = useCallback(async () => {
+    if (!canViewAudit) return;
+    setTermLoading(true);
+    try {
+      setTermSessions(await terminalApi.listSessions());
+    } catch (err) {
+      message.error(getErrorMessage(err, "加载 WebSSH 会话审计记录失败"));
+    } finally {
+      setTermLoading(false);
+    }
+  }, [canViewAudit, message]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    void loadTerminalSessions();
+  }, [loadTerminalSessions]);
 
   if (!canViewAudit) {
     return (
@@ -184,13 +216,76 @@ export const AuditPage: React.FC = () => {
     },
   ];
 
+  const termColumns: ColumnsType<TerminalSession> = [
+    {
+      title: "接入时间",
+      dataIndex: "started_at",
+      width: 160,
+      render: (val: string) => dayjs(val).format("YYYY-MM-DD HH:mm:ss"),
+    },
+    {
+      title: "运维操作人",
+      dataIndex: "username",
+      width: 120,
+      render: (val: string) => <span className="mono-text font-semibold">{val}</span>,
+    },
+    {
+      title: "目标主机 / 环境",
+      key: "host",
+      width: 220,
+      render: (_, r) => (
+        <Space size={6}>
+          <EnvBadge env={r.host_env_tag} compact />
+          <span className="mono-text">{r.host_hostname}</span>
+        </Space>
+      ),
+    },
+    {
+      title: "状态",
+      dataIndex: "status",
+      width: 100,
+      render: (st: string) =>
+        st === "ACTIVE" ? <Badge status="processing" text="在线" /> : <Badge status="default" text="已关闭" />,
+    },
+    {
+      title: "命令数",
+      dataIndex: "command_count",
+      width: 85,
+      render: (cnt: number) => <Tag color="blue">{cnt}</Tag>,
+    },
+    {
+      title: "高危拦截",
+      dataIndex: "high_risk_hits",
+      width: 95,
+      render: (hits: number) =>
+        hits > 0 ? <Tag color="error">{hits} 次拦截</Tag> : <Tag color="success">0</Tag>,
+    },
+    {
+      title: "来源 IP",
+      dataIndex: "client_ip",
+      width: 140,
+      render: (val?: string | null) => <span className="mono-text">{val || "-"}</span>,
+    },
+    {
+      title: "命令回放",
+      key: "replay",
+      fixed: "right",
+      width: 105,
+      render: (_, r) => (
+        <Button type="link" size="small" icon={<CodeOutlined />} onClick={() => setReplaySession(r)}>
+          回放 ({r.command_history?.length ?? 0})
+        </Button>
+      ),
+    },
+  ];
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <Alert
         type="success"
         showIcon
         icon={<SafetyCertificateOutlined />}
-        message="全链路不可篡改操作审计（仅追加写入 · 严禁物理删除 · 敏感凭据自动脱敏）"
+        message="全链路不可篡改操作审计（仅追加写入 · 严禁物理删除 · 敏感凭据自动脱敏 · WebSSH 逐命令回放）"
       />
 
       <Row gutter={[16, 16]}>
@@ -235,86 +330,205 @@ export const AuditPage: React.FC = () => {
         </Col>
       </Row>
 
-      <Card className="ops-card" styles={{ body: { padding: 16 } }}>
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 10,
-            justifyContent: "space-between",
-            marginBottom: 14,
-          }}
-        >
-          <Space wrap size={8}>
-            <Select
-              allowClear
-              placeholder="风险级别"
-              style={{ width: 120 }}
-              value={riskFilter}
-              onChange={(v) => {
-                setRiskFilter(v);
-                setPage(1);
-              }}
-              options={[
-                { label: "CRITICAL", value: "CRITICAL" },
-                { label: "HIGH", value: "HIGH" },
-                { label: "MEDIUM", value: "MEDIUM" },
-                { label: "LOW", value: "LOW" },
-              ]}
-            />
-            <Select
-              allowClear
-              placeholder="环境标签"
-              style={{ width: 110 }}
-              value={envFilter}
-              onChange={(v) => {
-                setEnvFilter(v);
-                setPage(1);
-              }}
-              options={[
-                { label: "PRD", value: "PRD" },
-                { label: "UAT", value: "UAT" },
-                { label: "TEST", value: "TEST" },
-                { label: "DEV", value: "DEV" },
-              ]}
-            />
-            <Input
-              allowClear
-              prefix={<SearchOutlined />}
-              placeholder="搜索动作 / 操作人 / 资源ID"
-              style={{ width: 240 }}
-              value={q}
-              onChange={(e) => {
-                setQ(e.target.value);
-                setPage(1);
-              }}
-            />
-          </Space>
+      <Card className="ops-card" styles={{ body: { padding: "8px 16px 16px" } }}>
+        <Tabs
+          items={[
+            {
+              key: "audit_logs",
+              label: (
+                <Space size={6}>
+                  <AuditOutlined />
+                  <span>全量合规审计流水</span>
+                </Space>
+              ),
+              children: (
+                <>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: 10,
+                      justifyContent: "space-between",
+                      marginBottom: 14,
+                    }}
+                  >
+                    <Space wrap size={8}>
+                      <Select
+                        allowClear
+                        placeholder="风险级别"
+                        style={{ width: 120 }}
+                        value={riskFilter}
+                        onChange={(v) => {
+                          setRiskFilter(v);
+                          setPage(1);
+                        }}
+                        options={[
+                          { label: "CRITICAL", value: "CRITICAL" },
+                          { label: "HIGH", value: "HIGH" },
+                          { label: "MEDIUM", value: "MEDIUM" },
+                          { label: "LOW", value: "LOW" },
+                        ]}
+                      />
+                      <Select
+                        allowClear
+                        placeholder="环境标签"
+                        style={{ width: 110 }}
+                        value={envFilter}
+                        onChange={(v) => {
+                          setEnvFilter(v);
+                          setPage(1);
+                        }}
+                        options={[
+                          { label: "PRD", value: "PRD" },
+                          { label: "UAT", value: "UAT" },
+                          { label: "TEST", value: "TEST" },
+                          { label: "DEV", value: "DEV" },
+                        ]}
+                      />
+                      <Input
+                        allowClear
+                        prefix={<SearchOutlined />}
+                        placeholder="搜索动作 / 操作人 / 资源ID"
+                        style={{ width: 240 }}
+                        value={q}
+                        onChange={(e) => {
+                          setQ(e.target.value);
+                          setPage(1);
+                        }}
+                      />
+                    </Space>
 
-          <Button icon={<ReloadOutlined />} onClick={() => void loadData()} loading={loading}>
-            刷新
-          </Button>
-        </div>
+                    <Button icon={<ReloadOutlined />} onClick={() => void loadData()} loading={loading}>
+                      刷新
+                    </Button>
+                  </div>
 
-        <Table
-          rowKey="id"
-          columns={columns}
-          dataSource={logs}
-          loading={loading}
-          scroll={{ x: 1120 }}
-          pagination={{
-            current: page,
-            pageSize,
-            total,
-            showSizeChanger: true,
-            showTotal: (t) => `共 ${t} 条不可变审计记录`,
-            onChange: (p, ps) => {
-              setPage(p);
-              setPageSize(ps);
+                  <Table
+                    rowKey="id"
+                    columns={columns}
+                    dataSource={logs}
+                    loading={loading}
+                    scroll={{ x: 1120 }}
+                    pagination={{
+                      current: page,
+                      pageSize,
+                      total,
+                      showSizeChanger: true,
+                      showTotal: (t) => `共 ${t} 条不可变审计记录`,
+                      onChange: (p, ps) => {
+                        setPage(p);
+                        setPageSize(ps);
+                      },
+                    }}
+                  />
+                </>
+              ),
             },
-          }}
+            {
+              key: "webssh_replay",
+              label: (
+                <Space size={6}>
+                  <CodeOutlined />
+                  <span>WebSSH 会话审计与命令回放 ({termSessions.length})</span>
+                </Space>
+              ),
+              children: (
+                <>
+                  <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+                    <Button icon={<ReloadOutlined />} onClick={() => void loadTerminalSessions()} loading={termLoading}>
+                      刷新会话
+                    </Button>
+                  </div>
+                  <Table
+                    rowKey="id"
+                    columns={termColumns}
+                    dataSource={termSessions}
+                    loading={termLoading}
+                    scroll={{ x: 1020 }}
+                    pagination={{ pageSize: 15 }}
+                    size="small"
+                  />
+                </>
+              ),
+            },
+          ]}
         />
       </Card>
+
+      <Drawer
+        title={
+          replaySession
+            ? `WebSSH 命令回放：${replaySession.username} @ ${replaySession.host_hostname}`
+            : "WebSSH 命令回放"
+        }
+        open={Boolean(replaySession)}
+        width={680}
+        onClose={() => setReplaySession(null)}
+      >
+        {replaySession && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <Descriptions bordered column={2} size="small">
+              <Descriptions.Item label="操作人">{replaySession.username}</Descriptions.Item>
+              <Descriptions.Item label="主机环境">
+                <Space size={6}>
+                  <EnvBadge env={replaySession.host_env_tag} compact />
+                  <span className="mono-text">{replaySession.host_hostname}</span>
+                </Space>
+              </Descriptions.Item>
+              <Descriptions.Item label="接入时间">
+                {dayjs(replaySession.started_at).format("YYYY-MM-DD HH:mm:ss")}
+              </Descriptions.Item>
+              <Descriptions.Item label="结束时间">
+                {replaySession.closed_at ? dayjs(replaySession.closed_at).format("YYYY-MM-DD HH:mm:ss") : "会话进行中"}
+              </Descriptions.Item>
+            </Descriptions>
+
+            <div
+              className="mono-text"
+              style={{
+                background: "#090d16",
+                color: "#e2e8f0",
+                borderRadius: 8,
+                padding: 14,
+                minHeight: 280,
+                maxHeight: 460,
+                overflowY: "auto",
+                fontSize: 12.5,
+                lineHeight: 1.7,
+                border: "1px solid #1e293b",
+              }}
+            >
+              {(replaySession.command_history ?? []).length === 0 ? (
+                <div style={{ color: "#64748b" }}>本次 WebSSH 会话暂未捕获输入命令行。</div>
+              ) : (
+                replaySession.command_history.map((item, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      padding: "4px 6px",
+                      borderRadius: 4,
+                      marginBottom: 4,
+                      background: item.blocked ? "rgba(239, 68, 68, 0.16)" : "transparent",
+                      borderLeft: item.blocked ? "3px solid #ef4444" : "3px solid transparent",
+                    }}
+                  >
+                    <span style={{ color: "#64748b", marginRight: 8 }}>
+                      [{dayjs(item.ts).format("HH:mm:ss")}]
+                    </span>
+                    <span style={{ color: "#38bdf8", marginRight: 6 }}>$</span>
+                    <span style={{ color: item.blocked ? "#fca5a5" : "#e2e8f0" }}>{item.command}</span>
+                    {item.blocked && (
+                      <Tag color="error" style={{ marginLeft: 8, fontSize: 10.5 }}>
+                        已拦截 ({(item.rule_ids ?? []).join(", ")})
+                      </Tag>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </Drawer>
 
       <Drawer
         title="审计事件详情快照"

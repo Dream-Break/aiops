@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertOutlined,
   CheckCircleOutlined,
@@ -77,18 +77,28 @@ export const MonitoringPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
   const [envFilter, setEnvFilter] = useState<string | undefined>(undefined);
   const [keyword, setKeyword] = useState("");
+  const [debouncedKeyword, setDebouncedKeyword] = useState("");
   const [page, setPage] = useState(1);
 
   // V2.0-A Real Host Telemetry State
   const [hosts, setHosts] = useState<Host[]>([]);
   const [selectedHostId, setSelectedHostId] = useState<string | undefined>(undefined);
+  const selectedHostIdRef = useRef<string | undefined>(undefined);
+  selectedHostIdRef.current = selectedHostId;
   const [metricWindow, setMetricWindow] = useState<"15m" | "1h" | "6h" | "24h">("1h");
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [metricsSeries, setMetricsSeries] = useState<HostMetricsSeriesResponse | null>(null);
   const [samplingNow, setSamplingNow] = useState(false);
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(keyword.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+
   const loadMetrics = useCallback(async (hid?: string, win?: "15m" | "1h" | "6h" | "24h") => {
-    const targetId = hid ?? selectedHostId;
+    const targetId = hid ?? selectedHostIdRef.current;
     if (!targetId) return;
     try {
       const res = await observabilityApi.hostMetrics(targetId, win ?? metricWindow);
@@ -96,7 +106,7 @@ export const MonitoringPage: React.FC = () => {
     } catch {
       // ignore transient error
     }
-  }, [selectedHostId, metricWindow]);
+  }, [metricWindow]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -107,7 +117,7 @@ export const MonitoringPage: React.FC = () => {
           severity,
           status: statusFilter,
           env_tag: envFilter,
-          q: keyword.trim() || undefined,
+          q: debouncedKeyword || undefined,
           page,
           page_size: 10,
         }),
@@ -117,17 +127,16 @@ export const MonitoringPage: React.FC = () => {
       setAlerts(alRes.items);
       setTotal(alRes.total);
       setHosts(hRes.items);
-      if (hRes.items.length > 0 && !selectedHostId) {
+      if (hRes.items.length > 0 && !selectedHostIdRef.current) {
         const prdDefault = hRes.items.find((h) => h.hostname === "target-prd-01") ?? hRes.items[0];
         setSelectedHostId(prdDefault.id);
-        await loadMetrics(prdDefault.id, metricWindow);
       }
     } catch (err) {
       message.error(getErrorMessage(err, "加载统一监控视图失败"));
     } finally {
       setLoading(false);
     }
-  }, [severity, statusFilter, envFilter, keyword, page, message, selectedHostId, metricWindow, loadMetrics]);
+  }, [severity, statusFilter, envFilter, debouncedKeyword, page, message]);
 
   useEffect(() => {
     void loadAll();
@@ -165,15 +174,15 @@ export const MonitoringPage: React.FC = () => {
     }
   };
 
-  const buildMetricOption = (
+  const buildMetricOption = useCallback((
     title: string,
     color: string,
     areaColor: string,
     values: number[],
+    times: string[],
     unit: string,
     maxY?: number,
   ) => {
-    const times = (metricsSeries?.points ?? []).map((p) => dayjs(p.sampled_at).format("HH:mm:ss"));
     return {
       title: { text: title, textStyle: { fontSize: 12.5, fontWeight: 600, color: "#0f172a" }, left: 6, top: 4 },
       tooltip: { trigger: "axis" as const, valueFormatter: (v: unknown) => `${v}${unit}` },
@@ -202,13 +211,18 @@ export const MonitoringPage: React.FC = () => {
         },
       ],
     };
-  };
+  }, []);
 
-  const pts = metricsSeries?.points ?? [];
-  const cpuOpt = buildMetricOption("CPU 使用率 (%)", "#2563eb", "rgba(37,99,235,0.14)", pts.map((p) => p.cpu_pct), "%", 100);
-  const memOpt = buildMetricOption("内存使用率 (%)", "#7c3aed", "rgba(124,58,237,0.14)", pts.map((p) => p.mem_pct), "%", 100);
-  const diskOpt = buildMetricOption("磁盘使用率 (%)", "#ea580c", "rgba(234,88,12,0.14)", pts.map((p) => p.disk_pct), "%", 100);
-  const loadOpt = buildMetricOption("系统 1 分钟负载 (Load 1m)", "#059669", "rgba(5,150,105,0.14)", pts.map((p) => p.load_1m), "");
+  const { cpuOpt, memOpt, diskOpt, loadOpt } = useMemo(() => {
+    const pts = metricsSeries?.points ?? [];
+    const times = pts.map((p) => dayjs(p.sampled_at).format("HH:mm:ss"));
+    return {
+      cpuOpt: buildMetricOption("CPU 使用率 (%)", "#2563eb", "rgba(37,99,235,0.14)", pts.map((p) => p.cpu_pct), times, "%", 100),
+      memOpt: buildMetricOption("内存使用率 (%)", "#7c3aed", "rgba(124,58,237,0.14)", pts.map((p) => p.mem_pct), times, "%", 100),
+      diskOpt: buildMetricOption("磁盘使用率 (%)", "#ea580c", "rgba(234,88,12,0.14)", pts.map((p) => p.disk_pct), times, "%", 100),
+      loadOpt: buildMetricOption("系统 1 分钟负载 (Load 1m)", "#059669", "rgba(5,150,105,0.14)", pts.map((p) => p.load_1m), times, ""),
+    };
+  }, [metricsSeries, buildMetricOption]);
 
   const columns: ColumnsType<UnifiedAlert> = [
     {
@@ -461,7 +475,7 @@ export const MonitoringPage: React.FC = () => {
               <span>主机实时性能监控（30s 采样）</span>
               {metricsSeries?.latest && (
                 <Tag color="geekblue" className="mono-text" style={{ marginInlineEnd: 0 }}>
-                  样本 {pts.length} · {dayjs(metricsSeries.latest.sampled_at).format("HH:mm:ss")}
+                  样本 {(metricsSeries.points ?? []).length} · {dayjs(metricsSeries.latest.sampled_at).format("HH:mm:ss")}
                 </Tag>
               )}
             </Space>

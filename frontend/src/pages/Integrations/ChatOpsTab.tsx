@@ -246,8 +246,13 @@ export const ChatOpsTab: React.FC = () => {
             cancelText="取消"
             disabled={!isAdmin}
             onConfirm={async () => {
-              await notificationsApi.deleteChannel(r.id);
-              await loadAll();
+              try {
+                await notificationsApi.deleteChannel(r.id);
+                message.success("通知通道已删除");
+                await loadAll();
+              } catch (err) {
+                message.error(getErrorMessage(err, "删除通知通道失败"));
+              }
             }}
           >
             <Button type="link" size="small" danger icon={<DeleteOutlined />} disabled={!isAdmin}>

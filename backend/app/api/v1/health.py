@@ -25,6 +25,7 @@ async def health_check(db: AsyncSession = Depends(get_db)) -> dict:
         "service": settings.APP_NAME,
         "version": settings.APP_VERSION,
         "sprint": "V2.0-B",
+        "demo_mode": bool(settings.ENABLE_DEMO_SEED),
         "components": {
             "database": "ok" if db_ok else "error",
             "redis": "ok" if redis_ok else "error",

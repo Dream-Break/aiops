@@ -258,9 +258,13 @@ export const KnowledgePage: React.FC = () => {
               okText="删除"
               cancelText="取消"
               onConfirm={async () => {
-                await knowledgeApi.deleteDocument(r.id);
-                message.success("文档已删除");
-                await loadAll();
+                try {
+                  await knowledgeApi.deleteDocument(r.id);
+                  message.success("文档已删除");
+                  await loadAll();
+                } catch (err) {
+                  message.error(getErrorMessage(err, "删除知识文档失败"));
+                }
               }}
             >
               <Button type="link" size="small" danger icon={<DeleteOutlined />}>
@@ -313,9 +317,14 @@ export const KnowledgePage: React.FC = () => {
                       cancelText="取消"
                       onConfirm={async (e) => {
                         e?.stopPropagation();
-                        await knowledgeApi.deleteBase(kb.id);
-                        if (selectedKbId === kb.id) setSelectedKbId("ALL");
-                        await loadAll();
+                        try {
+                          await knowledgeApi.deleteBase(kb.id);
+                          message.success("知识库已删除");
+                          if (selectedKbId === kb.id) setSelectedKbId("ALL");
+                          await loadAll();
+                        } catch (err) {
+                          message.error(getErrorMessage(err, "删除知识库失败"));
+                        }
                       }}
                     >
                       <Button

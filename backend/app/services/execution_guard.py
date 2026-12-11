@@ -79,6 +79,17 @@ def render_script_with_params(
     secret_values: list[str] = []
 
     # Validate defined schema parameters
+    for meta in schema_list:
+        if not isinstance(meta, dict) or not meta.get("name"):
+            continue
+        pname = str(meta["name"])
+        if not PARAM_NAME_RE.match(pname):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"非法参数名：{pname}（仅允许字母/下划线开头的标识符）",
+            )
+
+    # Validate defined schema parameters
     for name, meta in schema_by_name.items():
         val = incoming.get(name)
         if val is None or val == "":
@@ -149,15 +160,142 @@ def render_script_with_params(
                 header_lines.append(f'set "{k}={v}"')
 
     if header_lines:
-        lines = rendered_body.splitlines()
-        if lines and lines[0].startswith("#!"):
-            rendered_script = "\n".join([lines[0], *header_lines, *lines[1:]])
-        else:
-            rendered_script = "\n".join([*header_lines, rendered_body])
+        rendered_script = _inject_header_lines(rendered_body, lang, header_lines)
     else:
         rendered_script = rendered_body
 
     return rendered_script, compute_sha256(rendered_script), sanitized, secret_values
+
+
+def _inject_powershell_headers(body: str, header_lines: list[str]) -> str:
+    """Insert $env: assignments AFTER leading comments, [CmdletBinding(...)], and param(...) block."""
+    lines = body.splitlines()
+    n = len(lines)
+    i = 0
+    in_block_comment = False
+    while i < n:
+        s = lines[i].strip()
+        if in_block_comment:
+            if "#>" in s:
+                in_block_comment = False
+            i += 1
+            continue
+        if not s or s.startswith("#"):
+            i += 1
+            continue
+        if s.startswith("<#"):
+            if "#>" not in s[2:]:
+                in_block_comment = True
+            i += 1
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            i += 1
+            continue
+        break
+
+    if i < n and re.match(r"^param\s*\(", lines[i].strip(), re.IGNORECASE):
+        depth = 0
+        in_sq = False
+        in_dq = False
+        found_open = False
+        while i < n:
+            ln = lines[i]
+            j = 0
+            while j < len(ln):
+                ch = ln[j]
+                if in_sq:
+                    if ch == "'" and j + 1 < len(ln) and ln[j + 1] == "'":
+                        j += 2
+                        continue
+                    if ch == "'":
+                        in_sq = False
+                elif in_dq:
+                    if ch == "`" and j + 1 < len(ln):
+                        j += 2
+                        continue
+                    if ch == '"':
+                        in_dq = False
+                else:
+                    if ch == "#":
+                        break
+                    if ch == "'":
+                        in_sq = True
+                    elif ch == '"':
+                        in_dq = True
+                    elif ch == "(":
+                        depth += 1
+                        found_open = True
+                    elif ch == ")" and found_open:
+                        depth -= 1
+                        if depth == 0:
+                            i += 1
+                            return "\n".join([*lines[:i], *header_lines, *lines[i:]])
+                j += 1
+            i += 1
+        return "\n".join([*lines, *header_lines])
+
+    return "\n".join([*lines[:i], *header_lines, *lines[i:]])
+
+
+def _inject_python_headers(body: str, header_lines: list[str]) -> str:
+    """Insert os.environ assignments AFTER shebang, encoding comments, docstring, and __future__ imports."""
+    lines = body.splitlines()
+    n = len(lines)
+    i = 0
+    # Skip shebang, comments, and blank lines
+    while i < n:
+        s = lines[i].strip()
+        if not s or s.startswith("#"):
+            i += 1
+            continue
+        break
+
+    # Skip optional module docstring
+    if i < n:
+        s = lines[i].strip()
+        for q in ('"""', "'''"):
+            if s.startswith(q):
+                if s.count(q) >= 2 and len(s) > len(q) * 2:
+                    i += 1
+                else:
+                    i += 1
+                    while i < n and q not in lines[i]:
+                        i += 1
+                    if i < n:
+                        i += 1
+                break
+
+    # Skip blank lines, comments, and `from __future__ import ...`
+    in_paren = False
+    while i < n:
+        s = lines[i].strip()
+        if in_paren:
+            if ")" in s:
+                in_paren = False
+            i += 1
+            continue
+        if not s or s.startswith("#"):
+            i += 1
+            continue
+        if s.startswith("from __future__ import"):
+            if "(" in s and ")" not in s:
+                in_paren = True
+            i += 1
+            continue
+        break
+
+    return "\n".join([*lines[:i], *header_lines, *lines[i:]])
+
+
+def _inject_header_lines(rendered_body: str, lang: str, header_lines: list[str]) -> str:
+    if lang == "powershell":
+        return _inject_powershell_headers(rendered_body, header_lines)
+    if lang == "python":
+        return _inject_python_headers(rendered_body, header_lines)
+    lines = rendered_body.splitlines()
+    if lines and lines[0].startswith("#!"):
+        return "\n".join([lines[0], *header_lines, *lines[1:]])
+    return "\n".join([*header_lines, rendered_body])
 
 
 def scan_rendered_script(rendered_script: str, language: str) -> dict[str, Any]:

@@ -31,8 +31,9 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode; adminOnly?: boolean 
   const { user, loading } = useAuth();
   if (loading) {
     return (
-      <div style={{ height: "100vh", display: "flex", alignItems: "center", justifyContent: "center" }}>
-        <Spin size="large" tip="正在校验安全会话..." />
+      <div style={{ height: "100vh", display: "flex", flexDirection: "column", gap: 12, alignItems: "center", justifyContent: "center" }}>
+        <Spin size="large" />
+        <span style={{ color: "#64748b", fontSize: 13 }}>正在校验安全会话...</span>
       </div>
     );
   }

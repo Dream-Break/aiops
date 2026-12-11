@@ -175,8 +175,8 @@ export const UsersPage: React.FC = () => {
               options={[
                 { label: "管理员 (admin) - 全量权限与用户管理", value: "admin" },
                 { label: "运维工程师 (operator) - 主机/凭证操作与探测", value: "operator" },
-                { label: "变更评审员 (reviewer) - 只读查看（Sprint 2 脚本评审）", value: "reviewer" },
-                { label: "合规审计员 (auditor) - 只读查看（Sprint 4 审计查阅）", value: "auditor" },
+                { label: "变更评审员 (reviewer) - 只读查看与脚本/编排/知识评审发布", value: "reviewer" },
+                { label: "合规审计员 (auditor) - 只读查看与合规审计查阅", value: "auditor" },
               ]}
             />
           </Form.Item>

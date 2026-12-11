@@ -463,7 +463,7 @@ export const MCPConnectorsTab: React.FC = () => {
       <Alert
         type="info"
         showIcon
-        message="MCP 统一连接器底座（「一鱼多吃」）：同一套适配器同时服务统一可观测/交付门户、DAG 编排节点、资产同步桥梁及未来全局 AI 助手。所有凭据 AES-256-GCM 密文落库且内置 SSRF / 禁重定向保护。"
+        message="MCP 统一连接器底座（「一鱼多吃」）：同一套适配器同时服务统一可观测/交付门户、DAG 编排节点、资产同步桥梁及全局 AI 排障助手。所有凭据 AES-256-GCM 密文落库且内置 SSRF / 禁重定向保护。"
       />
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>

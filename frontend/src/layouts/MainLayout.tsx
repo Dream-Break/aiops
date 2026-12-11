@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ApartmentOutlined,
   AuditOutlined,
@@ -21,12 +21,14 @@ import {
   RobotOutlined,
   RocketOutlined,
   SafetyCertificateOutlined,
+  SwapOutlined,
   TeamOutlined,
   UserOutlined,
 } from "@ant-design/icons";
-import { Avatar, Button, Dropdown, Layout, Menu, Space, Tag, Tooltip } from "antd";
+import { App, Avatar, Button, Dropdown, Layout, Menu, Space, Tag, Tooltip } from "antd";
 import type { MenuProps } from "antd";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
+import { apiClient, getErrorMessage } from "../api/client";
 import { CopilotFloatingDrawer } from "../components/CopilotFloatingDrawer";
 import { RoleBadge } from "../components/RoleBadge";
 import { useAuth } from "../contexts/AuthContext";
@@ -54,11 +56,27 @@ const ROUTE_TITLES: Record<string, string> = {
   "/topology": "应用与资产依赖拓扑图",
 };
 
+const DEMO_QUICK_ACCOUNTS: Array<{ username: string; password: string; label: string }> = [
+  { username: "admin", password: "Admin!2026", label: "系统管理员 (admin)" },
+  { username: "operator", password: "Operator!2026", label: "运维工程师 (operator)" },
+  { username: "reviewer", password: "Reviewer!2026", label: "变更评审员 (reviewer)" },
+  { username: "auditor", password: "Auditor!2026", label: "合规审计员 (auditor)" },
+];
+
 export const MainLayout: React.FC = () => {
   const [collapsed, setCollapsed] = useState(false);
-  const { user, isAdmin, logout } = useAuth();
+  const [demoMode, setDemoMode] = useState(false);
+  const { user, isAdmin, login, logout } = useAuth();
+  const { message } = App.useApp();
   const location = useLocation();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    apiClient
+      .get<{ demo_mode?: boolean }>("/health")
+      .then((res) => setDemoMode(Boolean(res.data?.demo_mode)))
+      .catch(() => {});
+  }, []);
 
   const menuItems: MenuProps["items"] = [
     {
@@ -180,6 +198,34 @@ export const MainLayout: React.FC = () => {
   ];
 
   const userMenu: MenuProps["items"] = [
+    ...(demoMode
+      ? [
+          {
+            key: "demo_switch",
+            icon: <SwapOutlined />,
+            label: "快速切换演示角色",
+            children: DEMO_QUICK_ACCOUNTS.map((acc) => ({
+              key: `switch_${acc.username}`,
+              label: acc.label,
+              disabled: user?.username === acc.username,
+              onClick: async () => {
+                try {
+                  await login(acc.username, acc.password);
+                  message.success(`已切换演示角色：${acc.label}`);
+                  if (acc.username === "operator" && location.pathname === "/audit") {
+                    navigate("/dashboard", { replace: true });
+                  } else if (acc.username !== "admin" && location.pathname === "/users") {
+                    navigate("/dashboard", { replace: true });
+                  }
+                } catch (err) {
+                  message.error(getErrorMessage(err, "切换演示角色失败"));
+                }
+              },
+            })),
+          },
+          { type: "divider" as const },
+        ]
+      : []),
     {
       key: "logout",
       icon: <LogoutOutlined />,

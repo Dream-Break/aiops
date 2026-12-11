@@ -325,6 +325,15 @@ async def seed_database() -> None:
                         )
                     )
                     logger.info("Created demo Mock ITSM ticket '%s'", tk["ticket_no"])
+                elif tk["ticket_no"] == "CHG20261209001":
+                    # Auto-refresh demo approved change window if expiring within 24h so demos stay working
+                    win_end = exists_tk.window_end
+                    if win_end and win_end.tzinfo is None:
+                        win_end = win_end.replace(tzinfo=timezone.utc)
+                    if win_end is None or win_end < now + timedelta(days=1):
+                        exists_tk.status = "SCHEDULED_FOR_IMPLEMENTATION"
+                        exists_tk.window_start = now - timedelta(hours=2)
+                        exists_tk.window_end = now + timedelta(days=7)
 
             # 4. Seed 1 Demo DAG Workflow Template
             wf_name = "linux-inspect-approve-change-dag"
@@ -879,6 +888,124 @@ async def seed_database() -> None:
                         )
                     )
                     logger.info("Created demo inspection report for '%s'", sched_name)
+
+            # 9b. Demo UX: Ensure 1 PUBLISHED write_change script + 1 PUBLISHED workflow exist for out-of-box PRD Change Gate & Copilot Track-A demos
+            pub_wr_name = "demo-nginx-safe-reload"
+            pub_wr_asset = (
+                await db.execute(select(ScriptAsset).where(ScriptAsset.name == pub_wr_name))
+            ).scalar_one_or_none()
+            pub_wr_ver: ScriptVersion | None = None
+            if pub_wr_asset is None:
+                wr_content = (
+                    "#!/usr/bin/env bash\nset -euo pipefail\n"
+                    'SVC="${SERVICE_NAME:-nginx}"\n'
+                    "echo \"[Demo Change] Checking configuration for service: ${SVC}\"\n"
+                    "if command -v nginx >/dev/null 2>&1; then nginx -t; fi\n"
+                    "echo \"::set-output name=service::${SVC}\"\n"
+                    "echo \"[Demo Change] Safe reload dry-check passed.\"\n"
+                )
+                wr_rb = (
+                    "#!/usr/bin/env bash\nset -euo pipefail\n"
+                    "echo \"[Demo Rollback] Restoring last known good config for ${SERVICE_NAME:-nginx}\"\n"
+                )
+                wr_schema = {
+                    "parameters": [
+                        {"name": "SERVICE_NAME", "type": "string", "required": False, "default": "nginx", "secret": False}
+                    ]
+                }
+                pub_wr_asset = ScriptAsset(
+                    name=pub_wr_name,
+                    description="已定稿生产变更演示脚本（用于开箱体验 PRD ITSM 变更门禁与 Copilot 轨道 A 行动卡片）",
+                    category=ScriptCategory.CHANGE.value,
+                    language=ScriptLanguage.BASH.value,
+                    os_family=OsFamily.LINUX.value,
+                    access_mode=AccessMode.WRITE_CHANGE.value,
+                    owner_id=admin.id,
+                )
+                db.add(pub_wr_asset)
+                await db.flush()
+                pub_wr_ver = ScriptVersion(
+                    asset_id=pub_wr_asset.id,
+                    version="v1.0.0",
+                    content=wr_content,
+                    rollback_content=wr_rb,
+                    params_schema=wr_schema,
+                    source_type=ScriptSourceType.MANUAL.value,
+                    status=ScriptStatus.PUBLISHED.value,
+                    content_sha256=compute_version_sha256(wr_content, wr_rb),
+                    static_scan_result=scan_script_content(wr_content, ScriptLanguage.BASH.value, wr_rb),
+                    created_by=author_id,
+                    last_edited_by=author_id,
+                    published_by=admin.id,
+                    published_at=now,
+                )
+                db.add(pub_wr_ver)
+                await db.flush()
+                pub_wr_asset.latest_published_version_id = pub_wr_ver.id
+                logger.info("Created demo PUBLISHED write_change script '%s'", pub_wr_name)
+            else:
+                pub_wr_ver = (
+                    await db.execute(
+                        select(ScriptVersion)
+                        .where(
+                            ScriptVersion.asset_id == pub_wr_asset.id,
+                            ScriptVersion.status == ScriptStatus.PUBLISHED.value,
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+
+            pub_wf_name = "demo-prd-change-release-dag"
+            exists_pub_wf = (
+                await db.execute(select(WorkflowTemplate).where(WorkflowTemplate.name == pub_wf_name))
+            ).scalar_one_or_none()
+            if exists_pub_wf is None and pub_inspect_ver is not None and pub_wr_ver is not None:
+                prd_host_obj = (await db.execute(select(Host).where(Host.ci_id == "ci-prd-01").limit(1))).scalar_one_or_none()
+                default_host_ids = [str(prd_host_obj.id)] if prd_host_obj is not None else []
+                db.add(
+                    WorkflowTemplate(
+                        name=pub_wf_name,
+                        description="已定稿标准发布编排：只读健康预检 -> 受控配置变更（支持 PRD 变更门禁与自动回滚）",
+                        version="v1.0.0",
+                        status=WorkflowStatus.PUBLISHED.value,
+                        dag_definition={
+                            "nodes": [
+                                {
+                                    "id": "precheck_health",
+                                    "type": "SCRIPT_NODE",
+                                    "position": {"x": 80, "y": 130},
+                                    "data": {
+                                        "label": "1. 主机健康预检",
+                                        "script_asset_id": str(pub_inspect_asset.id),
+                                        "script_version_id": str(pub_inspect_ver.id),
+                                        "host_ids": default_host_ids,
+                                        "on_failure": "ABORT",
+                                    },
+                                },
+                                {
+                                    "id": "safe_reload",
+                                    "type": "SCRIPT_NODE",
+                                    "position": {"x": 380, "y": 130},
+                                    "data": {
+                                        "label": "2. 受控服务配置重载",
+                                        "script_asset_id": str(pub_wr_asset.id),
+                                        "script_version_id": str(pub_wr_ver.id),
+                                        "host_ids": default_host_ids,
+                                        "params_binding": {"SERVICE_NAME": "{{inputs.SERVICE_NAME}}"},
+                                        "on_failure": "AUTO_ROLLBACK",
+                                    },
+                                },
+                            ],
+                            "edges": [
+                                {"id": "pub_e1", "source": "precheck_health", "target": "safe_reload"},
+                            ],
+                        },
+                        created_by=author_id,
+                        published_by=admin.id,
+                        published_at=now,
+                    )
+                )
+                logger.info("Created demo PUBLISHED workflow template '%s'", pub_wf_name)
 
             # 10. V2.0-B: Built-in 5-SOP Knowledge Base, 4 Agents & Demo ChatOps Channel
             await ensure_builtin_knowledge_base(db, owner_id=admin.id)

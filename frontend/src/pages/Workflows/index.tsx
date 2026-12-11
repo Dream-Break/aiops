@@ -40,6 +40,7 @@ import {
   Empty,
   Form,
   Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Select,
@@ -131,7 +132,50 @@ const CustomDAGNode: React.FC<NodeProps> = ({ data, type, selected }) => {
       </div>
       <div style={{ fontWeight: 700, fontSize: 13, color: "#0f172a", marginTop: 6 }}>{label}</div>
       <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>{sub}</div>
-      <Handle type="source" position={Position.Right} style={{ background: meta.border }} />
+      {type === "BRANCH_NODE" ? (
+        <>
+          <span
+            style={{
+              position: "absolute",
+              right: 10,
+              top: "24%",
+              fontSize: 9.5,
+              fontWeight: 700,
+              color: "#15803d",
+              pointerEvents: "none",
+            }}
+          >
+            T
+          </span>
+          <Handle
+            id="true"
+            type="source"
+            position={Position.Right}
+            style={{ top: "32%", background: "#16a34a" }}
+          />
+          <span
+            style={{
+              position: "absolute",
+              right: 10,
+              top: "64%",
+              fontSize: 9.5,
+              fontWeight: 700,
+              color: "#b91c1c",
+              pointerEvents: "none",
+            }}
+          >
+            F
+          </span>
+          <Handle
+            id="false"
+            type="source"
+            position={Position.Right}
+            style={{ top: "72%", background: "#dc2626" }}
+          />
+        </>
+      ) : (
+        <Handle type="source" position={Position.Right} style={{ background: meta.border }} />
+      )}
     </div>
   );
 };
@@ -248,8 +292,27 @@ export const WorkflowsPage: React.FC = () => {
 
   useEffect(() => {
     const wfId = searchParams.get("workflowId");
-    void loadAll(wfId);
-    if (wfId) setSearchParams({}, { replace: true });
+    const hostIdsRaw = searchParams.get("hostIds");
+    const autoOpen = searchParams.get("autoOpen");
+    void (async () => {
+      await loadAll(wfId);
+      if (wfId && autoOpen === "1") {
+        const preHostIds = (hostIdsRaw || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        execForm.resetFields();
+        execForm.setFieldsValue({
+          override_host_ids: preHostIds.length ? preHostIds : undefined,
+          confirm_high_risk: false,
+          timeout_sec: 180,
+        });
+        setExecOpen(true);
+      }
+      if (wfId || hostIdsRaw || autoOpen) {
+        setSearchParams({}, { replace: true });
+      }
+    })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -269,13 +332,20 @@ export const WorkflowsPage: React.FC = () => {
       })),
     );
     setRfEdges(
-      (def.edges || []).map((e) => ({
-        id: e.id || `${e.source}-${e.target}`,
-        source: e.source,
-        target: e.target,
-        label: e.label,
-        animated: true,
-      })),
+      (def.edges || []).map((e) => {
+        const lbl = typeof e.label === "string" ? e.label : undefined;
+        const low = (lbl || e.sourceHandle || "").toLowerCase();
+        const stroke = low === "true" ? "#16a34a" : low === "false" ? "#dc2626" : undefined;
+        return {
+          id: e.id || `${e.source}-${e.target}`,
+          source: e.source,
+          target: e.target,
+          sourceHandle: e.sourceHandle ?? (low === "true" || low === "false" ? low : undefined),
+          label: lbl,
+          style: stroke ? { stroke, strokeWidth: 2 } : undefined,
+          animated: true,
+        };
+      }),
     );
     setSelectedNodeId(null);
 
@@ -308,9 +378,47 @@ export const WorkflowsPage: React.FC = () => {
   const onConnect = useCallback(
     (connection: Connection) => {
       if (!isEditable) return;
-      setRfEdges((eds) => addEdge({ ...connection, animated: true }, eds));
+      const srcNode = rfNodes.find((n) => n.id === connection.source);
+      let label: string | undefined;
+      let style: React.CSSProperties | undefined;
+      if (srcNode?.type === "BRANCH_NODE") {
+        if (connection.sourceHandle === "false") {
+          label = "FALSE";
+          style = { stroke: "#dc2626", strokeWidth: 2 };
+        } else {
+          label = "TRUE";
+          style = { stroke: "#16a34a", strokeWidth: 2 };
+        }
+      }
+      setRfEdges((eds) => addEdge({ ...connection, label, style, animated: true }, eds));
     },
-    [isEditable, setRfEdges],
+    [isEditable, rfNodes, setRfEdges],
+  );
+
+  const handleEdgeClick = useCallback(
+    (_: React.MouseEvent, edge: Edge) => {
+      if (!isEditable) return;
+      const srcNode = rfNodes.find((n) => n.id === edge.source);
+      if (srcNode?.type !== "BRANCH_NODE") return;
+      const cur = String(edge.label || "").toUpperCase();
+      const nextLabel = cur === "TRUE" ? "FALSE" : cur === "FALSE" ? "" : "TRUE";
+      const nextHandle = nextLabel === "TRUE" ? "true" : nextLabel === "FALSE" ? "false" : undefined;
+      const nextStyle =
+        nextLabel === "TRUE"
+          ? { stroke: "#16a34a", strokeWidth: 2 }
+          : nextLabel === "FALSE"
+            ? { stroke: "#dc2626", strokeWidth: 2 }
+            : undefined;
+      setRfEdges((eds) =>
+        eds.map((e) =>
+          e.id === edge.id
+            ? { ...e, label: nextLabel || undefined, sourceHandle: nextHandle, style: nextStyle }
+            : e,
+        ),
+      );
+      message.info(`分支连线已切换为：${nextLabel || "无条件放行"}（记得点击「保存 DAG」）`);
+    },
+    [isEditable, rfNodes, setRfEdges, message],
   );
 
   const handleAddNode = (nodeType: DAGNodeDef["type"]) => {
@@ -487,6 +595,7 @@ export const WorkflowsPage: React.FC = () => {
           source: e.source,
           target: e.target,
           label: typeof e.label === "string" ? e.label : undefined,
+          sourceHandle: e.sourceHandle ?? undefined,
         })) as DAGEdgeDef[],
       };
       await workflowsApi.update(selectedWf.id, { dag_definition: dagPayload });
@@ -566,16 +675,44 @@ export const WorkflowsPage: React.FC = () => {
     }
   };
 
+  const requiredInputKeys = useMemo(() => {
+    if (!selectedWf) return [] as string[];
+    const keys = new Set<string>();
+    const rawJson = JSON.stringify(selectedWf.dag_definition?.nodes ?? []);
+    const re = /\{\{\s*inputs\.([a-zA-Z0-9_]+)\s*\}\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(rawJson)) !== null) {
+      keys.add(m[1]);
+    }
+    return Array.from(keys);
+  }, [selectedWf]);
+
   const handleExecuteWorkflow = async () => {
     if (!selectedWf) return;
     try {
       const vals = await execForm.validateFields();
+      let mergedInputs: Record<string, unknown> = { ...(vals.inputs || {}) };
+      if (vals.extra_inputs_json && String(vals.extra_inputs_json).trim()) {
+        try {
+          const parsed = JSON.parse(String(vals.extra_inputs_json));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            mergedInputs = { ...mergedInputs, ...(parsed as Record<string, unknown>) };
+          } else {
+            message.error("额外参数 JSON 必须为对象格式");
+            return;
+          }
+        } catch {
+          message.error("额外参数 JSON 格式不合法");
+          return;
+        }
+      }
       setExecSubmitting(true);
       const ex = await workflowsApi.execute(selectedWf.id, {
         override_host_ids: vals.override_host_ids?.length ? vals.override_host_ids : null,
         itsm_ticket_id: vals.itsm_ticket_id?.trim() || null,
-        confirm_high_risk: false,
-        timeout_sec: 180,
+        inputs: mergedInputs,
+        confirm_high_risk: Boolean(vals.confirm_high_risk),
+        timeout_sec: Number(vals.timeout_sec) || 180,
       });
       message.success(`DAG 编排已发起执行（ID: ${ex.id.slice(0, 8)}），正在跳转实时终端`);
       setExecOpen(false);
@@ -739,6 +876,7 @@ export const WorkflowsPage: React.FC = () => {
                     disabled={!canOperate}
                     onClick={() => {
                       execForm.resetFields();
+                      execForm.setFieldsValue({ confirm_high_risk: false, timeout_sec: 180 });
                       setExecOpen(true);
                     }}
                   >
@@ -762,9 +900,13 @@ export const WorkflowsPage: React.FC = () => {
                       cancelText="取消"
                       okButtonProps={{ danger: true }}
                       onConfirm={async () => {
-                        await workflowsApi.remove(selectedWf.id);
-                        message.success("编排已删除");
-                        await loadAll(null);
+                        try {
+                          await workflowsApi.remove(selectedWf.id);
+                          message.success("编排已删除");
+                          await loadAll(null);
+                        } catch (err) {
+                          message.error(getErrorMessage(err, "删除编排失败"));
+                        }
                       }}
                     >
                       <Button size="small" danger icon={<DeleteOutlined />} />
@@ -788,6 +930,7 @@ export const WorkflowsPage: React.FC = () => {
                 onEdgesChange={isEditable ? onEdgesChange : undefined}
                 onConnect={onConnect}
                 onNodeClick={handleNodeClick}
+                onEdgeClick={handleEdgeClick}
                 fitView
               >
                 <Background gap={18} color="#e2e8f0" />
@@ -1066,6 +1209,26 @@ export const WorkflowsPage: React.FC = () => {
               }
             />
           </Form.Item>
+          {requiredInputKeys.length > 0 && (
+            <Card size="small" title="编排动态入参 ({{inputs.*}})" style={{ marginBottom: 12 }}>
+              {requiredInputKeys.map((k) => (
+                <Form.Item key={k} name={["inputs", k]} label={<span className="mono-text">{k}</span>} style={{ marginBottom: 8 }}>
+                  <Input placeholder={`输入 ${k} 的参数值`} />
+                </Form.Item>
+              ))}
+            </Card>
+          )}
+          <Form.Item name="extra_inputs_json" label="额外输入参数 JSON（可选）">
+            <Input.TextArea rows={2} className="mono-text" placeholder='{"SERVICE_NAME": "nginx"}' />
+          </Form.Item>
+          <Space size={24}>
+            <Form.Item name="timeout_sec" label="单节点超时 (秒)" initialValue={180}>
+              <InputNumber min={10} max={3600} />
+            </Form.Item>
+            <Form.Item name="confirm_high_risk" label="CONFIRM 级高风险二次确认" valuePropName="checked">
+              <Switch />
+            </Form.Item>
+          </Space>
         </Form>
       </Modal>
 

@@ -21,6 +21,7 @@ import {
   App,
   Button,
   Card,
+  DatePicker,
   Drawer,
   Form,
   Input,
@@ -84,6 +85,7 @@ export const IntegrationsPage: React.FC = () => {
   const [presets, setPresets] = useState<Record<string, Record<string, unknown>>>({});
   const [connLoading, setConnLoading] = useState(false);
   const [connModalOpen, setConnModalOpen] = useState(false);
+  const [connSubmitting, setConnSubmitting] = useState(false);
   const [editingConn, setEditingConn] = useState<ITSMConnector | null>(null);
   const [connForm] = Form.useForm();
 
@@ -92,6 +94,7 @@ export const IntegrationsPage: React.FC = () => {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [workflows, setWorkflows] = useState<WorkflowTemplate[]>([]);
   const [ticketModalOpen, setTicketModalOpen] = useState(false);
+  const [ticketSubmitting, setTicketSubmitting] = useState(false);
   const [editingTicket, setEditingTicket] = useState<MockITSMTicket | null>(null);
   const [ticketForm] = Form.useForm();
   const [worklogTicket, setWorklogTicket] = useState<MockITSMTicket | null>(null);
@@ -195,6 +198,7 @@ export const IntegrationsPage: React.FC = () => {
       if (vals.auth_api_key?.trim()) acObj.api_key = vals.auth_api_key.trim();
       if (Object.keys(acObj).length > 0) authConfig = acObj;
 
+      setConnSubmitting(true);
       if (editingConn) {
         await itsmApi.updateConnector(editingConn.id, {
           name: vals.name,
@@ -225,6 +229,8 @@ export const IntegrationsPage: React.FC = () => {
     } catch (err: unknown) {
       if ((err as { errorFields?: unknown })?.errorFields) return;
       message.error(getErrorMessage(err, "保存 ITSM 适配器失败"));
+    } finally {
+      setConnSubmitting(false);
     }
   };
 
@@ -232,12 +238,19 @@ export const IntegrationsPage: React.FC = () => {
   const handleSaveTicket = async () => {
     try {
       const vals = await ticketForm.validateFields();
+      const ws = dayjs(vals.window_start);
+      const we = dayjs(vals.window_end);
+      if (!ws.isValid() || !we.isValid()) {
+        message.error("请选择有效的变更窗口起止时间");
+        return;
+      }
+      setTicketSubmitting(true);
       if (editingTicket) {
         await itsmApi.updateMockTicket(editingTicket.id, {
           title: vals.title,
           status: vals.status,
-          window_start: dayjs(vals.window_start).toISOString(),
-          window_end: dayjs(vals.window_end).toISOString(),
+          window_start: ws.toISOString(),
+          window_end: we.toISOString(),
           related_ci_ids: vals.related_ci_ids || [],
         });
         message.success("演练变更单已更新");
@@ -247,8 +260,8 @@ export const IntegrationsPage: React.FC = () => {
           ticket_type: "CHANGE",
           title: vals.title,
           status: vals.status,
-          window_start: dayjs(vals.window_start).toISOString(),
-          window_end: dayjs(vals.window_end).toISOString(),
+          window_start: ws.toISOString(),
+          window_end: we.toISOString(),
           related_ci_ids: vals.related_ci_ids || [],
         });
         message.success("演练变更单已创建");
@@ -258,6 +271,22 @@ export const IntegrationsPage: React.FC = () => {
     } catch (err: unknown) {
       if ((err as { errorFields?: unknown })?.errorFields) return;
       message.error(getErrorMessage(err, "保存演练变更单失败"));
+    } finally {
+      setTicketSubmitting(false);
+    }
+  };
+
+  const handleQuickActivateTicket = async (r: MockITSMTicket) => {
+    try {
+      await itsmApi.updateMockTicket(r.id, {
+        status: "SCHEDULED_FOR_IMPLEMENTATION",
+        window_start: dayjs().subtract(1, "hour").toISOString(),
+        window_end: dayjs().add(7, "day").toISOString(),
+      });
+      message.success(`变更单 ${r.ticket_no} 已切为可实施状态且窗口顺延 7 天`);
+      await loadItsm();
+    } catch (err) {
+      message.error(getErrorMessage(err, "快捷顺延变更单失败"));
     }
   };
 
@@ -375,8 +404,13 @@ export const IntegrationsPage: React.FC = () => {
             cancelText="取消"
             disabled={!isAdmin}
             onConfirm={async () => {
-              await llmProvidersApi.remove(r.id);
-              await loadLlm();
+              try {
+                await llmProvidersApi.remove(r.id);
+                message.success("模型配置已删除");
+                await loadLlm();
+              } catch (err) {
+                message.error(getErrorMessage(err, "删除模型配置失败"));
+              }
             }}
           >
             <Button type="link" size="small" danger icon={<DeleteOutlined />} disabled={!isAdmin}>
@@ -461,8 +495,13 @@ export const IntegrationsPage: React.FC = () => {
             cancelText="取消"
             disabled={!isAdmin}
             onConfirm={async () => {
-              await itsmApi.deleteConnector(r.id);
-              await loadItsm();
+              try {
+                await itsmApi.deleteConnector(r.id);
+                message.success("ITSM 适配器已删除");
+                await loadItsm();
+              } catch (err) {
+                message.error(getErrorMessage(err, "删除适配器失败"));
+              }
             }}
           >
             <Button type="link" size="small" danger icon={<DeleteOutlined />} disabled={!isAdmin}>
@@ -533,9 +572,19 @@ export const IntegrationsPage: React.FC = () => {
       title: "操作",
       key: "op",
       fixed: "right",
-      width: 125,
+      width: 215,
       render: (_, r) => (
-        <Space size={4}>
+        <Space size={2}>
+          <Tooltip title={canManageMockTickets ? "一键审批并把变更窗口顺延至未来 7 天" : "仅 admin / reviewer 可操作"}>
+            <Button
+              type="link"
+              size="small"
+              disabled={!canManageMockTickets}
+              onClick={() => void handleQuickActivateTicket(r)}
+            >
+              立即生效(+7天)
+            </Button>
+          </Tooltip>
           <Tooltip title={canManageMockTickets ? "编辑演练变更单" : "仅 admin / reviewer 可审批或维护变更单"}>
             <Button
               type="link"
@@ -548,8 +597,8 @@ export const IntegrationsPage: React.FC = () => {
                   ticket_no: r.ticket_no,
                   title: r.title,
                   status: r.status,
-                  window_start: dayjs(r.window_start).format("YYYY-MM-DD HH:mm:ss"),
-                  window_end: dayjs(r.window_end).format("YYYY-MM-DD HH:mm:ss"),
+                  window_start: dayjs(r.window_start),
+                  window_end: dayjs(r.window_end),
                   related_ci_ids: r.related_ci_ids,
                 });
                 setTicketModalOpen(true);
@@ -564,8 +613,13 @@ export const IntegrationsPage: React.FC = () => {
               okText="删除"
               cancelText="取消"
               onConfirm={async () => {
-                await itsmApi.deleteMockTicket(r.id);
-                await loadItsm();
+                try {
+                  await itsmApi.deleteMockTicket(r.id);
+                  message.success("演练变更单已删除");
+                  await loadItsm();
+                } catch (err) {
+                  message.error(getErrorMessage(err, "删除演练变更单失败"));
+                }
               }}
             >
               <Button type="link" size="small" danger icon={<DeleteOutlined />} />
@@ -725,8 +779,8 @@ export const IntegrationsPage: React.FC = () => {
                         ticketForm.setFieldsValue({
                           ticket_no: `CHG${dayjs().format("YYYYMMDDHHmm")}`,
                           status: "SCHEDULED_FOR_IMPLEMENTATION",
-                          window_start: dayjs().subtract(1, "hour").format("YYYY-MM-DD HH:mm:ss"),
-                          window_end: dayjs().add(24, "hour").format("YYYY-MM-DD HH:mm:ss"),
+                          window_start: dayjs().subtract(1, "hour"),
+                          window_end: dayjs().add(7, "day"),
                           related_ci_ids: ["ci-prd-01"],
                         });
                         setTicketModalOpen(true);
@@ -810,6 +864,7 @@ export const IntegrationsPage: React.FC = () => {
         open={connModalOpen}
         onCancel={() => setConnModalOpen(false)}
         onOk={() => void handleSaveConn()}
+        confirmLoading={connSubmitting}
         okText="保存配置"
         cancelText="取消"
         width={620}
@@ -875,6 +930,7 @@ export const IntegrationsPage: React.FC = () => {
         open={ticketModalOpen}
         onCancel={() => setTicketModalOpen(false)}
         onOk={() => void handleSaveTicket()}
+        confirmLoading={ticketSubmitting}
         okText="保存"
         cancelText="取消"
         width={560}
@@ -898,11 +954,11 @@ export const IntegrationsPage: React.FC = () => {
             />
           </Form.Item>
           <Space style={{ width: "100%" }} size={12}>
-            <Form.Item name="window_start" label="窗口开始 (YYYY-MM-DD HH:mm:ss)" style={{ flex: 1 }} rules={[{ required: true }]}>
-              <Input />
+            <Form.Item name="window_start" label="窗口开始时间" style={{ flex: 1 }} rules={[{ required: true, message: "请选择开始时间" }]}>
+              <DatePicker showTime format="YYYY-MM-DD HH:mm:ss" style={{ width: "100%" }} />
             </Form.Item>
-            <Form.Item name="window_end" label="窗口结束 (YYYY-MM-DD HH:mm:ss)" style={{ flex: 1 }} rules={[{ required: true }]}>
-              <Input />
+            <Form.Item name="window_end" label="窗口结束时间" style={{ flex: 1 }} rules={[{ required: true, message: "请选择结束时间" }]}>
+              <DatePicker showTime format="YYYY-MM-DD HH:mm:ss" style={{ width: "100%" }} />
             </Form.Item>
           </Space>
           <Form.Item name="related_ci_ids" label="关联主机 CI ID 列表">

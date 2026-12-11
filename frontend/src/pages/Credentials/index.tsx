@@ -378,7 +378,7 @@ export const CredentialsPage: React.FC = () => {
             )}
           </Form.Item>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            凭证提供方架构已预留 CredentialProvider 抽象，V2 可平滑切换至 JumpServer / 堡垒机动态取密。
+            凭证提供方架构已预留 CredentialProvider 抽象，支持扩展对接 JumpServer / 堡垒机动态取密。
           </Text>
         </Form>
       </Modal>

@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 
 import winrm
@@ -92,8 +94,29 @@ class WinRMExecutor:
     ) -> ExecutionResult:
         def _run_sync():
             session = self._build_session(target, cred, read_timeout=timeout_sec + 10)
-            if script.language == "bat":
-                return session.run_cmd(script.content)
+            lang = (script.language or "powershell").lower()
+            if lang == "bat":
+                if "\n" not in script.content and "\r" not in script.content:
+                    return session.run_cmd(script.content)
+                encoded = base64.b64encode(script.content.encode("utf-8")).decode("ascii")
+                tmp_name = f"aiops_{uuid.uuid4().hex[:12]}.cmd"
+                ps_wrapper = (
+                    f"$tmp = Join-Path $env:TEMP '{tmp_name}'; "
+                    f"$bytes = [Convert]::FromBase64String('{encoded}'); "
+                    f"[IO.File]::WriteAllText($tmp, [Text.Encoding]::UTF8.GetString($bytes)); "
+                    "try { cmd.exe /c $tmp; $rc = $LASTEXITCODE } "
+                    "finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }; "
+                    "exit $rc"
+                )
+                return session.run_ps(ps_wrapper)
+            if lang == "python":
+                encoded = base64.b64encode(script.content.encode("utf-8")).decode("ascii")
+                ps_wrapper = (
+                    f"$code = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')); "
+                    "$code | python -; "
+                    "exit $LASTEXITCODE"
+                )
+                return session.run_ps(ps_wrapper)
             return session.run_ps(script.content)
 
         try:

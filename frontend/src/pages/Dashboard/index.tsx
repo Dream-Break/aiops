@@ -466,7 +466,7 @@ export const DashboardPage: React.FC = () => {
             title={
               <Space>
                 <SafetyCertificateOutlined style={{ color: "#2563eb" }} />
-                <span>V2.0-A 全栈能力演进矩阵</span>
+                <span>AI Ops Hub V2.0 全栈能力演进矩阵</span>
               </Space>
             }
             extra={
