@@ -143,12 +143,18 @@ async def validate_schedule_target(
             )
         nodes, _, _ = validate_dag_definition(wf.dag_definition or {})
         write_reasons: list[str] = []
+        embedded_host_ids: set[uuid.UUID] = set()
         for n in nodes:
             ntype = n.get("type")
             ndata = n.get("data") or {}
             if ntype == "APPROVAL_NODE":
                 write_reasons.append(f"包含人工审批节点 {n['id']}")
             elif ntype == "SCRIPT_NODE":
+                for raw_hid in ndata.get("host_ids") or []:
+                    try:
+                        embedded_host_ids.add(uuid.UUID(str(raw_hid)))
+                    except Exception:
+                        pass
                 sv_id = ndata.get("script_version_id")
                 if sv_id:
                     sv = (
@@ -174,6 +180,14 @@ async def validate_schedule_target(
                     )
                     if str(tmeta.get("permission_level") or "READ").upper() == "WRITE":
                         write_reasons.append(f"MCP 节点 {n['id']} ({tname}) 为 WRITE 权限")
+                if str(ndata.get("target_env") or "").upper() == EnvTag.PRD.value:
+                    has_prd = True
+
+        if embedded_host_ids:
+            extra_hosts = list((await db.execute(select(Host).where(Host.id.in_(embedded_host_ids)))).scalars().all())
+            if any(h.env_tag == EnvTag.PRD.value for h in extra_hosts):
+                has_prd = True
+            target_env = highest_env_tag([h.env_tag for h in hosts + extra_hosts])
 
         if has_prd and write_reasons:
             if actor is not None:
@@ -373,10 +387,10 @@ async def trigger_scheduled_job_now(
                 raw_params=job.input_params or {},
             )
             post_scan = scan_rendered_script(rendered_text, ver.asset.language)
-            if post_scan["has_block"]:
+            if post_scan["has_block"] or post_scan["has_confirm"]:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="定时任务脚本渲染后命中 BLOCK 级高危指令，已中止触发",
+                    detail="定时任务脚本渲染后命中 BLOCK/CONFIRM 高危指令，无人值守触发已中止",
                 )
             execution = JobExecution(
                 exec_type=ExecutionType.SCRIPT_SINGLE.value,

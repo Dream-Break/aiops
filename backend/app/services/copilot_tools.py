@@ -193,7 +193,11 @@ class ReadOnlyToolDispatcher:
         readonly_mcp = [t for t in all_mcp_tools if str(t.get("permission_level") or "").upper() == "READ"]
         excluded_write_count = len(all_mcp_tools) - len(readonly_mcp)
 
-        catalog: list[dict[str, Any]] = list(BUILTIN_PLATFORM_TOOLS)
+        catalog: list[dict[str, Any]] = [
+            t
+            for t in BUILTIN_PLATFORM_TOOLS
+            if not (t["tool_id"] == "platform.list_audit_logs" and actor_role == UserRole.OPERATOR.value)
+        ]
         allow_script_exec = actor_role in (UserRole.ADMIN.value, UserRole.OPERATOR.value) and (
             agent is None or bool(agent.allow_readonly_script_exec)
         )
@@ -211,6 +215,39 @@ class ReadOnlyToolDispatcher:
             ]
         return catalog, excluded_write_count
 
+    async def _enforce_agent_category(
+        self,
+        db: AsyncSession,
+        *,
+        tool_id: str,
+        category: str,
+        actor: User,
+        client_ip: str | None,
+        agent: AIAgent | None,
+    ) -> None:
+        if agent is None or not agent.allowed_tool_categories:
+            return
+        if tool_id == "platform.run_readonly_diagnostic_script" and agent.allow_readonly_script_exec:
+            return
+        allowed_cats = {str(c).lower() for c in agent.allowed_tool_categories}
+        if str(category or "").lower() not in allowed_cats:
+            await record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="AI_COPILOT_RBAC_DENIED",
+                resource_type="ai_agent",
+                resource_id=str(agent.id),
+                risk_level="HIGH",
+                detail={"agent_slug": agent.slug, "tool_id": tool_id, "category": category, "reason": "category_not_allowed"},
+                client_ip=client_ip,
+            )
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"智能体策略拦截：[{agent.name}] 无权调用分类为 [{category}] 的工具 [{tool_id}]",
+            )
+
     async def dispatch(
         self,
         db: AsyncSession,
@@ -224,6 +261,17 @@ class ReadOnlyToolDispatcher:
     ) -> dict[str, Any]:
         args = arguments or {}
         t0 = time.perf_counter()
+
+        builtin_meta = next((t for t in BUILTIN_PLATFORM_TOOLS if t["tool_id"] == tool_id), None)
+        if builtin_meta is not None:
+            await self._enforce_agent_category(
+                db,
+                tool_id=tool_id,
+                category=str(builtin_meta.get("category") or ""),
+                actor=actor,
+                client_ip=client_ip,
+                agent=agent,
+            )
 
         # 1. Built-in platform read-only tools
         if tool_id == "platform.search_hosts":
@@ -388,6 +436,22 @@ class ReadOnlyToolDispatcher:
             return self._wrap_ok(tool_id, t0, out)
 
         if tool_id == "platform.list_audit_logs":
+            if actor.role not in (UserRole.ADMIN.value, UserRole.AUDITOR.value, UserRole.REVIEWER.value):
+                await record_audit(
+                    db,
+                    actor_id=actor.id,
+                    actor_name=actor.username,
+                    action="AI_COPILOT_RBAC_DENIED",
+                    resource_type="audit_log",
+                    risk_level="HIGH",
+                    detail={"tool_id": tool_id, "role": actor.role},
+                    client_ip=client_ip,
+                )
+                await db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"权限不足：角色 [{actor.role}] 无权通过 AI 助手查阅全量审计日志",
+                )
             stmt = select(AuditLog).order_by(AuditLog.created_at.desc())
             rl = str(args.get("risk_level") or "").strip().upper()
             if rl in ("LOW", "MEDIUM", "HIGH", "CRITICAL"):
@@ -441,6 +505,7 @@ class ReadOnlyToolDispatcher:
             actor=actor,
             client_ip=client_ip,
             t0=t0,
+            agent=agent,
         )
 
     async def _run_readonly_diag_script(
@@ -616,6 +681,7 @@ class ReadOnlyToolDispatcher:
         actor: User,
         client_ip: str | None,
         t0: float,
+        agent: AIAgent | None = None,
     ) -> dict[str, Any]:
         if "." in tool_id:
             ctype, tool_name = tool_id.split(".", 1)
@@ -641,6 +707,15 @@ class ReadOnlyToolDispatcher:
             conn, tool_meta = await mcp_registry.resolve_tool_permission(
                 db, connector_id=conn.id, tool_name=tool_name
             )
+
+        await self._enforce_agent_category(
+            db,
+            tool_id=f"{conn.connector_type}.{tool_name}",
+            category=str(conn.category or ""),
+            actor=actor,
+            client_ip=client_ip,
+            agent=agent,
+        )
 
         # PHYSICAL READ-ONLY BOUNDARY: unconditionally reject any non-READ MCP tool!
         if str(tool_meta.get("permission_level") or "").upper() != "READ":

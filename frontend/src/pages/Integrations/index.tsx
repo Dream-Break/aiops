@@ -1042,8 +1042,28 @@ export const IntegrationsPage: React.FC = () => {
           })}'`;
 
           const copyText = (txt: string, label: string) => {
-            void navigator.clipboard.writeText(txt);
-            message.success(`已复制${label}`);
+            const fallbackCopy = () => {
+              const ta = document.createElement("textarea");
+              ta.value = txt;
+              ta.style.position = "fixed";
+              ta.style.opacity = "0";
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand("copy");
+              document.body.removeChild(ta);
+            };
+            if (navigator.clipboard?.writeText) {
+              navigator.clipboard.writeText(txt).then(
+                () => message.success(`已复制${label}`),
+                () => {
+                  fallbackCopy();
+                  message.success(`已复制${label}`);
+                },
+              );
+            } else {
+              fallbackCopy();
+              message.success(`已复制${label}`);
+            }
           };
 
           return (

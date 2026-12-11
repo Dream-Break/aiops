@@ -509,6 +509,12 @@ export const copilotApi = {
       body: JSON.stringify({ content }),
     });
     if (!resp.ok || !resp.body) {
+      if (resp.status === 401) {
+        localStorage.removeItem("aiops_access_token");
+        if (window.location.pathname !== "/login") {
+          window.location.href = "/login";
+        }
+      }
       let detail = `HTTP ${resp.status}`;
       try {
         const j = (await resp.json()) as { detail?: string };
@@ -532,13 +538,18 @@ export const copilotApi = {
         else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
       }
       if (dataLines.length === 0) return;
-      const parsed = JSON.parse(dataLines.join("\n"));
-      if (evName === "tool_start") handlers.onToolStart?.(parsed);
-      else if (evName === "tool_done") handlers.onToolDone?.(parsed);
-      else if (evName === "token") handlers.onToken?.(parsed);
-      else if (evName === "citations") handlers.onCitations?.(parsed);
-      else if (evName === "cards") handlers.onCards?.(parsed);
-      else if (evName === "done") handlers.onDone?.(parsed);
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (evName === "tool_start") handlers.onToolStart?.(parsed as never);
+      else if (evName === "tool_done") handlers.onToolDone?.(parsed as never);
+      else if (evName === "token") handlers.onToken?.(parsed as never);
+      else if (evName === "citations") handlers.onCitations?.(parsed as never);
+      else if (evName === "cards") handlers.onCards?.(parsed as never);
+      else if (evName === "done") handlers.onDone?.(parsed as never);
     };
 
     while (true) {

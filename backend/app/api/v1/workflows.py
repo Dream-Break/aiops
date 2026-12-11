@@ -11,6 +11,7 @@ from app.core.database import get_db, get_session_factory
 from app.core.security import get_current_user, require_roles
 from app.models.asset import EnvTag, Host
 from app.models.execution import ExecutionStatus, ExecutionType, JobExecution, TriggerSource
+from app.models.schedule import ScheduledJob
 from app.models.script import AccessMode, ScriptStatus, ScriptVersion
 from app.models.user import User, UserRole
 from app.models.workflow import WorkflowStatus, WorkflowTemplate
@@ -24,7 +25,11 @@ from app.schemas.workflow import (
 from app.services.audit_service import record_audit
 from app.services.dag_engine import validate_dag_definition
 from app.services.execution_guard import highest_env_tag, sanitize_input_params
-from app.services.execution_runner import register_running_task, run_workflow_dag_execution
+from app.services.execution_runner import (
+    register_running_task,
+    run_workflow_dag_execution,
+    store_execution_raw_inputs,
+)
 from app.services.executor import UserContext
 from app.services.itsm_adapter import verify_change_gate
 from app.services.mcp.registry import mcp_registry
@@ -207,6 +212,17 @@ async def delete_workflow(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DAG 编排模板不存在")
     if wf.status == WorkflowStatus.PUBLISHED.value:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="已定稿编排模板禁止删除")
+    has_exec = (
+        await db.execute(select(JobExecution.id).where(JobExecution.workflow_template_id == workflow_id).limit(1))
+    ).scalar_one_or_none()
+    has_sched = (
+        await db.execute(select(ScheduledJob.id).where(ScheduledJob.workflow_template_id == workflow_id).limit(1))
+    ).scalar_one_or_none()
+    if has_exec is not None or has_sched is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该编排已被执行记录或定时任务引用，不可直接删除",
+        )
     name = wf.name
     await db.delete(wf)
     await record_audit(
@@ -470,6 +486,7 @@ async def execute_workflow(
         client_ip=_client_ip(request),
     )
     await db.commit()
+    await store_execution_raw_inputs(str(execution.id), payload.inputs)
 
     from app.api.v1.executions import _serialize_executions
 

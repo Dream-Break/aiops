@@ -196,6 +196,7 @@ class MCPToolRegistry:
         client_ip: str | None = None,
         source: str = "api",
         audit_read: bool = True,
+        commit_audit: bool = True,
     ) -> dict[str, Any]:
         conn, tool_meta = await self.resolve_tool_permission(
             db, connector_id=connector_id, tool_name=tool_name
@@ -218,7 +219,10 @@ class MCPToolRegistry:
                 detail={"connector": conn.name, "tool": tool_name, "permission_level": perm, "role": actor_role},
                 client_ip=client_ip,
             )
-            await db.commit()
+            if commit_audit:
+                await db.commit()
+            else:
+                await db.flush()
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"权限不足：角色 [{actor_role}] 无权调用 WRITE 级 MCP 工具 [{tool_name}]",
@@ -252,7 +256,10 @@ class MCPToolRegistry:
                 },
                 client_ip=client_ip,
             )
-            await db.commit()
+            if commit_audit:
+                await db.commit()
+            else:
+                await db.flush()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"参数安全校验拦截：{exc}",
@@ -275,7 +282,10 @@ class MCPToolRegistry:
                 },
                 client_ip=client_ip,
             )
-            await db.commit()
+            if commit_audit:
+                await db.commit()
+            else:
+                await db.flush()
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"MCP 工具调用失败（{type(exc).__name__}）",
@@ -302,7 +312,10 @@ class MCPToolRegistry:
                 },
                 client_ip=client_ip,
             )
-            await db.commit()
+            if commit_audit:
+                await db.commit()
+            else:
+                await db.flush()
 
         return {
             "tool_id": f"{conn.connector_type}.{tool_name}",

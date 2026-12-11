@@ -1,4 +1,5 @@
 import hashlib
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass
@@ -62,7 +63,7 @@ RULES: tuple[CommandRule, ...] = (
         rule_id="BLK_CHMOD_ROOT",
         level="BLOCK",
         languages=("bash", "python"),
-        pattern=re.compile(r"\bchmod\b[^\n]*-[a-zA-Z]*R[^\n]*\s+/(?=$|\s|;|&|\|)", re.IGNORECASE),
+        pattern=re.compile(r"\bchmod\b[^\n]*(?:-[a-zA-Z]*R|--recursive)[^\n]*\s+/(?=$|\s|;|&|\|)", re.IGNORECASE),
         title="禁止对根目录递归修改权限 (chmod -R /)",
         reason="递归改写根目录权限会破坏 SSH、sudo 与系统守护进程安全上下文。",
     ),
@@ -79,7 +80,9 @@ RULES: tuple[CommandRule, ...] = (
         level="BLOCK",
         languages=("powershell", "bat"),
         pattern=re.compile(
-            r"(Remove-Item[^\n]*['\"]?[cC]:\\(\*|Windows|System32|NTDS)?['\"]?[^\n]*-Recurse|\b(rd|rmdir)\s+/s[^\n]*[cC]:\\|\bdel\s+/[fFsSqQ\s]+[^\n]*[cC]:\\(Windows|System32|\*))",
+            r"((?:Remove-Item|\bri\b)[^\n]*['\"]?[cC]:\\(\*|Windows|System32|NTDS)?['\"]?[^\n]*-Recurse|"
+            r"(?:Remove-Item|\bri\b)[^\n]*-Recurse[^\n]*['\"]?[cC]:\\(\*|Windows|System32|NTDS)?['\"]?|"
+            r"\b(rd|rmdir)\s+/s[^\n]*[cC]:\\|\bdel\s+/[fFsSqQ\s]+[^\n]*[cC]:\\(Windows|System32|\*))",
             re.IGNORECASE,
         ),
         title="禁止递归删除 Windows 系统盘或域控关键目录",
@@ -194,13 +197,15 @@ def _detect_dangerous_rm(line: str) -> bool:
         if not tokens:
             continue
 
-        # Strip leading wrappers like sudo / env / nice / nohup
+        # Strip leading wrappers like sudo / env / nice / nohup / timeout / exec / ionice
         idx = 0
         while idx < len(tokens):
             tok = tokens[idx]
-            if tok in ("sudo", "nohup", "command", "builtin", "env"):
+            if tok in ("sudo", "nohup", "command", "builtin", "env", "nice", "exec", "timeout", "ionice"):
                 idx += 1
-                while idx < len(tokens) and tokens[idx].startswith("-"):
+                while idx < len(tokens) and (
+                    tokens[idx].startswith("-") or (tok == "timeout" and tokens[idx].rstrip("smhd").isdigit())
+                ):
                     idx += 1
                 continue
             break
@@ -243,7 +248,14 @@ def _detect_dangerous_rm(line: str) -> bool:
 
         if has_recursive:
             for p in paths:
-                normalized = re.sub(r"/{2,}", "/", p.strip().strip("'\""))
+                raw_p = re.sub(r"/{2,}", "/", p.strip().strip("'\""))
+                if raw_p.startswith("/"):
+                    has_glob_star = raw_p.endswith("/*")
+                    base_p = raw_p[:-2] if has_glob_star and len(raw_p) > 2 else raw_p
+                    norm_p = posixpath.normpath(base_p)
+                    normalized = f"{norm_p}/*" if has_glob_star and norm_p != "/" else norm_p
+                else:
+                    normalized = raw_p
                 if _CRITICAL_RM_EXACT_RE.match(normalized):
                     return True
                 # Also block `rm -rf /etc/*` or `rm -r -f /var/*` with trailing slash/glob variants
@@ -252,9 +264,33 @@ def _detect_dangerous_rm(line: str) -> bool:
     return False
 
 
+def _iter_logical_lines(content: str, lang: str) -> list[tuple[int, str]]:
+    """Join bash backslash line continuations while preserving starting line numbers."""
+    raw_lines = content.splitlines()
+    if lang != "bash":
+        return [(idx + 1, ln) for idx, ln in enumerate(raw_lines)]
+
+    merged: list[tuple[int, str]] = []
+    buf: list[str] = []
+    start_no = 1
+    for idx, ln in enumerate(raw_lines, start=1):
+        if not buf:
+            start_no = idx
+        stripped_r = ln.rstrip()
+        if stripped_r.endswith("\\") and not stripped_r.endswith("\\\\") and not ln.lstrip().startswith("#"):
+            buf.append(stripped_r[:-1])
+        else:
+            buf.append(ln)
+            merged.append((start_no, " ".join(part.strip() for part in buf if part.strip()) if len(buf) > 1 else buf[0]))
+            buf.clear()
+    if buf:
+        merged.append((start_no, " ".join(part.strip() for part in buf if part.strip())))
+    return merged
+
+
 def _scan_single_target(content: str, lang: str, target: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
-    for line_no, raw_line in enumerate(content.splitlines(), start=1):
+    for line_no, raw_line in _iter_logical_lines(content, lang):
         stripped = raw_line.strip()
         if _is_comment_line(stripped, lang):
             continue

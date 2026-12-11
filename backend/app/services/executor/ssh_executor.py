@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import time
 from collections.abc import Awaitable, Callable
 
@@ -124,17 +123,17 @@ class SSHExecutor:
         stream_callback: Callable[[LogChunk], Awaitable[None]],
     ) -> ExecutionResult:
         connect_kwargs = self._build_connect_kwargs(target, cred)
-        encoded = base64.b64encode(script.content.encode("utf-8")).decode("ascii")
-        if script.language == "python":
-            remote_cmd = f"python3 -c \"import base64,sys; exec(compile(base64.b64decode('{encoded}').decode('utf-8'), '<aiops>', 'exec'))\""
-        else:
-            remote_cmd = f"printf '%s' '{encoded}' | base64 -d | bash -s"
+        # Pass script via stdin instead of remote command line so secrets never appear in /proc/<pid>/cmdline
+        # and payloads are not constrained by OS ARG_MAX limits.
+        remote_cmd = "python3 -" if script.language == "python" else "bash -s"
 
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
 
         async with asyncssh.connect(**connect_kwargs) as conn:
-            proc = await conn.create_process(remote_cmd)
+            proc = await conn.create_process(remote_cmd, encoding="utf-8", errors="replace")
+            proc.stdin.write(script.content)
+            proc.stdin.write_eof()
 
             async def _pump(stream, stream_name: str, bucket: list[str]) -> None:
                 while True:

@@ -18,11 +18,34 @@ SENSITIVE_KEYS = {
 }
 
 
+SENSITIVE_KEY_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "private_key",
+    "ssh_key",
+    "authorization",
+    "cookie",
+    "credential",
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    low = key.lower()
+    if low in SENSITIVE_KEYS:
+        return True
+    if low.startswith("has_") or low.endswith("_count") or low.endswith("_id"):
+        return False
+    return any(sub in low for sub in SENSITIVE_KEY_SUBSTRINGS)
+
+
 def _sanitize_detail(data: Any) -> Any:
     if isinstance(data, dict):
         cleaned: dict[str, Any] = {}
         for k, v in data.items():
-            if str(k).lower() in SENSITIVE_KEYS:
+            if _is_sensitive_key(str(k)):
                 cleaned[k] = "***REDACTED***"
             else:
                 cleaned[k] = _sanitize_detail(v)
@@ -47,14 +70,14 @@ async def record_audit(
 ) -> AuditLog:
     entry = AuditLog(
         actor_id=actor_id,
-        actor_name=actor_name,
-        action=action,
-        resource_type=resource_type,
-        resource_id=resource_id,
-        env_tag=env_tag,
-        risk_level=risk_level,
+        actor_name=(actor_name or "system")[:64],
+        action=(action or "UNKNOWN")[:64],
+        resource_type=(resource_type or "system")[:64],
+        resource_id=resource_id[:128] if resource_id is not None else None,
+        env_tag=env_tag[:16] if env_tag is not None else None,
+        risk_level=(risk_level or "LOW")[:16],
         detail=_sanitize_detail(detail or {}),
-        client_ip=client_ip,
+        client_ip=client_ip[:64] if client_ip is not None else None,
     )
     db.add(entry)
     return entry

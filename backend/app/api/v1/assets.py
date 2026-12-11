@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.models.asset import Credential, EnvTag, Host, HostStatus, OsFamily
+from app.models.execution import ExecutionHostTask
 from app.models.user import User, UserRole
 from app.schemas.asset import (
     BatchProbeRequest,
@@ -323,6 +324,15 @@ async def delete_host(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="安全门禁拒绝：删除 PRD 生产主机仅限 admin 角色执行",
+        )
+
+    has_exec_task = (
+        await db.execute(select(ExecutionHostTask.id).where(ExecutionHostTask.host_id == host_id).limit(1))
+    ).scalar_one_or_none()
+    if has_exec_task is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该主机已有历史作业执行记录引用，不可直接删除",
         )
 
     ci_id = host.ci_id

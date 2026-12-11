@@ -589,6 +589,7 @@ async def run_copilot_turn(
             messages.append({"role": hm.role, "content": str(sanitize_for_llm(hm.content))[:1500]})
         messages.append({"role": "user", "content": str(sanitize_for_llm(clean_user_msg))})
 
+        client = None
         try:
             client = AsyncOpenAI(
                 base_url=provider.base_url.rstrip("/"),
@@ -702,6 +703,12 @@ async def run_copilot_turn(
             mode = "mock_fallback"
             model_name = f"builtin-copilot-v1 (fallback from {provider.model_name})"
             tool_traces = []
+        finally:
+            if client is not None and hasattr(client, "close"):
+                try:
+                    await client.close()
+                except Exception:
+                    pass
 
     if mode != "llm":
         assistant_text, tool_traces = await _run_offline_real_tools(
@@ -870,6 +877,7 @@ async def stream_copilot_turn(
             messages.append({"role": hm.role, "content": str(sanitize_for_llm(hm.content))[:1500]})
         messages.append({"role": "user", "content": str(sanitize_for_llm(clean_user_msg))})
 
+        client = None
         try:
             client = AsyncOpenAI(
                 base_url=provider.base_url.rstrip("/"),
@@ -878,6 +886,7 @@ async def stream_copilot_turn(
                 max_retries=1,
             )
             steps = 0
+            direct_reply = ""
             while steps < MAX_AGENT_STEPS:
                 resp = await client.chat.completions.create(
                     model=provider.model_name,
@@ -888,6 +897,7 @@ async def stream_copilot_turn(
                 choice_msg = resp.choices[0].message
                 tcalls = getattr(choice_msg, "tool_calls", None) or []
                 if not tcalls:
+                    direct_reply = choice_msg.content or ""
                     break
 
                 messages.append(
@@ -982,20 +992,26 @@ async def stream_copilot_turn(
 
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_msg_content})
 
-            stream_resp = await client.chat.completions.create(
-                model=provider.model_name,
-                messages=messages,
-                temperature=0.1,
-                stream=True,
-            )
             chunks: list[str] = []
-            async for part in stream_resp:
-                delta = ""
-                if getattr(part, "choices", None):
-                    delta = getattr(part.choices[0].delta, "content", None) or ""
-                if delta:
+            if direct_reply:
+                for idx in range(0, len(direct_reply), 24):
+                    delta = direct_reply[idx : idx + 24]
                     chunks.append(delta)
                     yield _sse_frame("token", {"delta": delta})
+            else:
+                stream_resp = await client.chat.completions.create(
+                    model=provider.model_name,
+                    messages=messages,
+                    temperature=0.1,
+                    stream=True,
+                )
+                async for part in stream_resp:
+                    delta = ""
+                    if getattr(part, "choices", None):
+                        delta = getattr(part.choices[0].delta, "content", None) or ""
+                    if delta:
+                        chunks.append(delta)
+                        yield _sse_frame("token", {"delta": delta})
 
             assistant_text = "".join(chunks).strip()
             if not assistant_text:
@@ -1008,6 +1024,12 @@ async def stream_copilot_turn(
             mode = "mock_fallback"
             model_name = f"builtin-copilot-v1 (fallback from {provider.model_name})"
             tool_traces = []
+        finally:
+            if client is not None and hasattr(client, "close"):
+                try:
+                    await client.close()
+                except Exception:
+                    pass
 
     if not streamed_from_llm:
         # Execute real read-only tools step by step and emit live progress events

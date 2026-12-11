@@ -13,6 +13,7 @@ import {
 import {
   Alert,
   App,
+  AutoComplete,
   Button,
   Card,
   Descriptions,
@@ -95,20 +96,18 @@ export const SchedulesPage: React.FC = () => {
       setHosts(hRes.items);
       setPublishedWorkflows(wfList.filter((w) => w.status === "PUBLISHED"));
 
+      const pubAssets = scList.filter((sc) => Boolean(sc.latest_published_version_id));
+      const detailResults = await Promise.allSettled(pubAssets.map((sc) => scriptsApi.get(sc.id)));
       const pubList: Array<{ asset: ScriptAssetSummary; versionId: string; versionLabel: string }> = [];
-      for (const sc of scList) {
-        if (sc.latest_published_version_id) {
-          try {
-            const detail: ScriptAssetDetail = await scriptsApi.get(sc.id);
-            const pubVer = detail.versions.find((v) => v.status === "PUBLISHED");
-            if (pubVer) {
-              pubList.push({ asset: sc, versionId: pubVer.id, versionLabel: pubVer.version });
-            }
-          } catch {
-            // ignore
+      detailResults.forEach((res, idx) => {
+        if (res.status === "fulfilled") {
+          const sc = pubAssets[idx];
+          const pubVer = res.value.versions.find((v) => v.status === "PUBLISHED");
+          if (pubVer) {
+            pubList.push({ asset: sc, versionId: pubVer.id, versionLabel: pubVer.version });
           }
         }
-      }
+      });
       setPublishedScripts(pubList);
     } catch (err) {
       message.error(getErrorMessage(err, "加载定时巡检任务失败"));
@@ -477,14 +476,9 @@ export const SchedulesPage: React.FC = () => {
             />
           </Form.Item>
           <Form.Item name="cron_expr" label="5 段 Cron 表达式（分 时 日 月 周）" rules={[{ required: true }]}>
-            <Select
-              mode="tags"
-              maxCount={1}
+            <AutoComplete
               options={CRON_PRESETS}
-              onChange={(arr) => {
-                const v = Array.isArray(arr) ? arr[arr.length - 1] : arr;
-                form.setFieldValue("cron_expr", v);
-              }}
+              placeholder="选择预设或输入 5 段 Cron（如 0 8 * * *）"
             />
           </Form.Item>
           <Form.Item name="is_inspection" label="自动生成健康巡检日报" valuePropName="checked">

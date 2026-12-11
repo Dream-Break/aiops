@@ -364,6 +364,7 @@ async def ingest_alert_webhook(
     x_alert_token: str | None = Header(default=None, alias="X-Alert-Token"),
     x_signature_256: str | None = Header(default=None, alias="X-Signature-256"),
     db: AsyncSession = Depends(get_db),
+    session_factory: async_sessionmaker[AsyncSession] = Depends(get_session_factory),
 ) -> dict[str, Any]:
     conn = (
         await db.execute(
@@ -445,21 +446,26 @@ async def ingest_alert_webhook(
                 )
             ).scalar_one_or_none()
 
-        resolved_ci = matched_host.ci_id if matched_host else (str(host_ci_id) if host_ci_id else None)
-        resolved_host = matched_host.hostname if matched_host else (str(hostname) if hostname else None)
+        resolved_ci = (matched_host.ci_id if matched_host else (str(host_ci_id) if host_ci_id else None))
+        if resolved_ci is not None:
+            resolved_ci = resolved_ci[:128]
+        resolved_host = (matched_host.hostname if matched_host else (str(hostname) if hostname else None))
+        if resolved_host is not None:
+            resolved_host = resolved_host[:128]
         resolved_env = (
             matched_host.env_tag
             if matched_host
-            else (str(item.get("env_tag") or labels.get("env") or "").upper() or None)
+            else (str(item.get("env_tag") or labels.get("env") or "").upper()[:16] or None)
         )
 
-        ext_id = str(item.get("external_alert_id") or item.get("event_id") or item.get("eventid") or "") or None
+        ext_id = (str(item.get("external_alert_id") or item.get("event_id") or item.get("eventid") or "")[:128]) or None
         raw_fp = str(
             item.get("fingerprint")
             or hashlib.sha256(
                 f"{conn.id}|{title}|{resolved_ci or resolved_host or 'global'}".encode("utf-8")
             ).hexdigest()[:32]
-        )
+        )[:128]
+        title = title[:256]
 
         existing = (
             await db.execute(
@@ -541,7 +547,7 @@ async def ingest_alert_webhook(
             or "监控紧急告警"
         )
         notify_event_async(
-            get_session_factory(),
+            session_factory,
             event_type="ALERT_CRITICAL",
             title=first_title,
             lines=[

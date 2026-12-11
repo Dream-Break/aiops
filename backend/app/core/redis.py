@@ -17,6 +17,16 @@ def get_redis() -> Redis:
     return redis_client
 
 
+def create_pubsub_redis() -> Redis:
+    """Create a dedicated Redis client without read timeout for long-lived Pub/Sub listeners."""
+    return Redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=2.0,
+        socket_timeout=None,
+    )
+
+
 async def check_redis_health() -> bool:
     try:
         client = get_redis()

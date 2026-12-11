@@ -16,6 +16,7 @@ import {
   MiniMap,
   Position,
   ReactFlow,
+  useNodesState,
   type Edge,
   type Node,
   type NodeProps,
@@ -153,27 +154,33 @@ export const TopologyPage: React.FC = () => {
     void loadTopology();
   }, [loadTopology]);
 
-  const { rfNodes, rfEdges } = useMemo(() => {
-    if (!topo) return { rfNodes: [] as Node[], rfEdges: [] as Edge[] };
-    const tiers: Record<number, TopologyNodeItem[]> = { 0: [], 1: [], 2: [] };
+  const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node>([]);
+
+  const { builtNodes, rfEdges } = useMemo(() => {
+    if (!topo) return { builtNodes: [] as Node[], rfEdges: [] as Edge[] };
+    const tiers: Record<number, TopologyNodeItem[]> = {};
     for (const n of topo.nodes) {
-      tiers[n.tier] = tiers[n.tier] ?? [];
-      tiers[n.tier].push(n);
+      const t = Number.isFinite(n.tier) ? n.tier : 0;
+      tiers[t] = tiers[t] ?? [];
+      tiers[t].push(n);
     }
-    const builtNodes: Node[] = [];
-    [0, 1, 2].forEach((tier) => {
-      const list = tiers[tier] || [];
-      const spacing = 275;
-      const startX = Math.max(40, (980 - list.length * spacing) / 2);
-      list.forEach((item, idx) => {
-        builtNodes.push({
-          id: item.id,
-          type: "topologyNode",
-          position: { x: startX + idx * spacing, y: 40 + tier * 185 },
-          data: { raw: item },
+    const nextNodes: Node[] = [];
+    Object.keys(tiers)
+      .map(Number)
+      .sort((a, b) => a - b)
+      .forEach((tier) => {
+        const list = tiers[tier] || [];
+        const spacing = 275;
+        const startX = Math.max(40, (980 - list.length * spacing) / 2);
+        list.forEach((item, idx) => {
+          nextNodes.push({
+            id: item.id,
+            type: "topologyNode",
+            position: { x: startX + idx * spacing, y: 40 + tier * 185 },
+            data: { raw: item },
+          });
         });
       });
-    });
     const builtEdges: Edge[] = topo.edges.map((e) => ({
       id: e.id,
       source: e.source,
@@ -183,8 +190,12 @@ export const TopologyPage: React.FC = () => {
       style: { stroke: "#64748b", strokeWidth: 1.6 },
       labelStyle: { fontSize: 10.5, fill: "#475569" },
     }));
-    return { rfNodes: builtNodes, rfEdges: builtEdges };
+    return { builtNodes: nextNodes, rfEdges: builtEdges };
   }, [topo]);
+
+  useEffect(() => {
+    setRfNodes(builtNodes);
+  }, [builtNodes, setRfNodes]);
 
   const openWebSSHForNode = async (node: TopologyNodeItem) => {
     if (!node.host_id) return;
@@ -269,6 +280,7 @@ export const TopologyPage: React.FC = () => {
           <ReactFlow
             nodes={rfNodes}
             edges={rfEdges}
+            onNodesChange={onNodesChange}
             nodeTypes={nodeTypes}
             fitView
             nodesDraggable

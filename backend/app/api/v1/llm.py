@@ -16,6 +16,7 @@ from app.schemas.llm import (
 )
 from app.services.ai_service import test_llm_provider_connection
 from app.services.audit_service import record_audit
+from app.services.url_guard import validate_connector_url
 
 router = APIRouter(prefix="/llm-providers", tags=["llm-providers"])
 
@@ -61,6 +62,10 @@ async def create_llm_provider(
     dup = (await db.execute(select(LLMProvider).where(LLMProvider.name == payload.name.strip()))).scalar_one_or_none()
     if dup is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="模型网关配置名称已存在")
+
+    ok_url, reason = validate_connector_url(payload.base_url, require_dns_check=False, allow_loopback=True)
+    if not ok_url:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=reason or "模型网关 Base URL 未通过 SSRF 安全校验")
 
     if payload.is_default:
         await db.execute(update(LLMProvider).values(is_default=False))
@@ -118,6 +123,9 @@ async def update_llm_provider(
         provider.name = payload.name.strip()
 
     if payload.base_url is not None:
+        ok_url, reason = validate_connector_url(payload.base_url, require_dns_check=False, allow_loopback=True)
+        if not ok_url:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=reason or "模型网关 Base URL 未通过 SSRF 安全校验")
         provider.base_url = payload.base_url.strip()
     if payload.model_name is not None:
         provider.model_name = payload.model_name.strip()

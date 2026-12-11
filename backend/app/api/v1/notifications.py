@@ -122,7 +122,14 @@ async def update_channel(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="通知通道不存在")
 
     if payload.name is not None:
-        ch.name = payload.name.strip()
+        new_name = payload.name.strip()
+        if new_name != ch.name:
+            dup = (
+                await db.execute(select(NotificationChannel).where(NotificationChannel.name == new_name))
+            ).scalar_one_or_none()
+            if dup is not None:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="通知通道名称已存在")
+        ch.name = new_name
     if payload.channel_type is not None:
         ch.channel_type = payload.channel_type.value
     if payload.connection_mode is not None:

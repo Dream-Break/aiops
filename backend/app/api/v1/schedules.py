@@ -241,7 +241,19 @@ async def toggle_schedule(
     job = (await db.execute(select(ScheduledJob).where(ScheduledJob.id == schedule_id))).scalar_one_or_none()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="定时任务不存在")
-    job.enabled = not job.enabled
+    new_enabled = not job.enabled
+    ip = _client_ip(request)
+    if new_enabled:
+        await validate_schedule_target(
+            db,
+            job_type=job.job_type,
+            script_version_id=job.script_version_id,
+            workflow_template_id=job.workflow_template_id,
+            host_ids=[uuid.UUID(str(h)) for h in (job.host_ids or [])],
+            actor=current_user,
+            client_ip=ip,
+        )
+    job.enabled = new_enabled
     job.next_run_at = parse_and_next_cron(job.cron_expr) if job.enabled else None
     await record_audit(
         db,
@@ -252,7 +264,7 @@ async def toggle_schedule(
         resource_id=str(job.id),
         risk_level="LOW",
         detail={"name": job.name, "enabled": job.enabled},
-        client_ip=_client_ip(request),
+        client_ip=ip,
     )
     await db.commit()
     await db.refresh(job)

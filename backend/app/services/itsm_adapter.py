@@ -2,11 +2,12 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
 import socket
 import uuid
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from sqlalchemy import select
@@ -16,9 +17,18 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.core.security import decrypt_secret
 from app.models.execution import JobExecution
 from app.models.itsm import ITSMConnector, ITSMConnectorType, MockITSMTicket
-from app.services.url_guard import create_safe_async_client, validate_connector_url
+from app.services.url_guard import create_safe_async_client, ensure_safe_http_response, validate_connector_url
 
 logger = logging.getLogger("aiops.itsm")
+
+SAFE_TICKET_NO_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,64}$")
+
+
+def _validate_ticket_no(ticket_no: str) -> str:
+    clean = (ticket_no or "").strip()
+    if not SAFE_TICKET_NO_RE.match(clean) or ".." in clean:
+        raise ValueError("变更单号格式非法，仅允许字母、数字及 . _ : @ - 字符（禁用引号/路径符）")
+    return clean
 
 ITSM_PRESET_TEMPLATES: dict[str, dict[str, Any]] = {
     ITSMConnectorType.MOCK_ITSM.value: {
@@ -254,6 +264,7 @@ async def verify_change_gate(
     else:
         # External REST ITSM adapter using configurable field_mapping
         try:
+            clean_ticket = _validate_ticket_no(ticket_no)
             ok_url, reason = validate_connector_url(connector.base_url, require_dns_check=False)
             if not ok_url:
                 raise RuntimeError(reason or "SSRF_BLOCKED")
@@ -270,7 +281,7 @@ async def verify_change_gate(
                     resp = await client.get(
                         f"{entry_prefix}/entry/{change_form}",
                         headers=auth_headers,
-                        params={"q": f"'{id_field}'=\"{ticket_no.strip()}\""},
+                        params={"q": f"'{id_field}'=\"{clean_ticket}\""},
                     )
                     if resp.status_code != 200:
                         raise RuntimeError(f"HTTP {resp.status_code}")
@@ -288,7 +299,7 @@ async def verify_change_gate(
                     resp = await client.get(
                         url,
                         headers=auth_headers,
-                        params={"$filter": f"{id_field} eq '{ticket_no.strip()}'"},
+                        params={"$filter": f"{id_field} eq '{clean_ticket}'"},
                     )
                     if resp.status_code != 200:
                         raise RuntimeError(f"HTTP {resp.status_code}")
@@ -305,7 +316,7 @@ async def verify_change_gate(
                     if auth_cfg.get("token"):
                         auth_headers["Authorization"] = f"Bearer {auth_cfg['token']}"
                     endpoint = mapping_cfg.get("change_endpoint", "/api/v1/changes/{ticket_id}").format(
-                        ticket_id=ticket_no.strip()
+                        ticket_id=quote(clean_ticket, safe="")
                     )
                     url = f"{connector.base_url.rstrip('/')}/{endpoint.lstrip('/')}"
                     resp = await client.get(url, headers=auth_headers)
@@ -510,6 +521,7 @@ async def writeback_execution_worklog(
             wrote = True
 
         # Automatic WorkLog / Journal writeback for external BMC Helix / Ivanti connectors (zero external callback needed)
+        conn: ITSMConnector | None = None
         if execution.itsm_connector_id is not None:
             conn = (
                 await db.execute(
@@ -519,78 +531,88 @@ async def writeback_execution_worklog(
                     )
                 )
             ).scalar_one_or_none()
-            if conn is not None and conn.connector_type in (
-                ITSMConnectorType.BMC_HELIX.value,
-                ITSMConnectorType.IVANTI.value,
-                ITSMConnectorType.SELF_ITSM.value,
-            ):
-                ok_url, _ = validate_connector_url(conn.base_url, require_dns_check=False)
-                if ok_url:
-                    mapping_cfg = conn.field_mapping or ITSM_PRESET_TEMPLATES.get(conn.connector_type, {})
-                    auth_cfg = _parse_auth_config(conn)
-                    try:
-                        async with create_safe_async_client(timeout=10.0) as client:
-                            if conn.connector_type == ITSMConnectorType.BMC_HELIX.value:
-                                headers = await _acquire_bmc_helix_headers(client, conn.base_url, auth_cfg)
-                                wl_form = str(mapping_cfg.get("worklog_form") or "CHG:WorkLog").strip()
-                                fm = mapping_cfg.get("field_mapping") or {}
-                                id_field = str(fm.get("ticket_id") or "Infrastructure Change ID")
-                                sum_field = str(mapping_cfg.get("worklog_summary_field") or "Description")
-                                det_field = str(mapping_cfg.get("worklog_detail_field") or "Detailed Description")
-                                base_clean = conn.base_url.rstrip("/")
-                                entry_prefix = base_clean if "/api/arsys/" in base_clean else f"{base_clean}/api/arsys/v1"
-                                resp = await client.post(
-                                    f"{entry_prefix}/entry/{wl_form}",
-                                    headers=headers,
-                                    json={
-                                        "values": {
-                                            id_field: execution.itsm_ticket_id,
-                                            sum_field: summary,
-                                            det_field: detail[:4000],
-                                            "Work Log Type": "General Information",
-                                        }
-                                    },
-                                )
-                                if resp.status_code < 300:
-                                    wrote = True
-                            elif conn.connector_type == ITSMConnectorType.IVANTI.value:
-                                headers = _build_ivanti_headers(auth_cfg)
-                                wl_ep = str(
-                                    mapping_cfg.get("worklog_endpoint") or "/api/odata/businessobject/journal__notess"
-                                ).strip("/")
-                                resp = await client.post(
-                                    f"{conn.base_url.rstrip('/')}/{wl_ep}",
-                                    headers=headers,
-                                    json={
-                                        "ParentLink_Category": "Change",
-                                        "ChangeNumber": execution.itsm_ticket_id,
-                                        "Subject": summary,
-                                        "NotesBody": detail[:4000],
-                                    },
-                                )
-                                if resp.status_code < 300:
-                                    wrote = True
-                            elif conn.connector_type == ITSMConnectorType.SELF_ITSM.value:
-                                headers = {"Accept": "application/json", "Content-Type": "application/json"}
-                                if auth_cfg.get("token"):
-                                    headers["Authorization"] = f"Bearer {auth_cfg['token']}"
-                                wl_ep = str(
-                                    mapping_cfg.get("worklog_endpoint") or "/api/v1/changes/{ticket_id}/worklogs"
-                                ).format(ticket_id=execution.itsm_ticket_id)
-                                resp = await client.post(
-                                    f"{conn.base_url.rstrip('/')}/{wl_ep.lstrip('/')}",
-                                    headers=headers,
-                                    json={
-                                        "execution_id": str(execution.id),
-                                        "status": execution.status,
-                                        "summary": summary,
-                                        "detail": detail[:4000],
-                                    },
-                                )
-                                if resp.status_code < 300:
-                                    wrote = True
-                    except Exception as exc:
-                        logger.warning("External ITSM auto-writeback failed (%s)", type(exc).__name__)
+        else:
+            conn = (
+                await db.execute(
+                    select(ITSMConnector)
+                    .where(ITSMConnector.is_default.is_(True), ITSMConnector.enabled.is_(True))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+        if conn is not None and conn.connector_type in (
+            ITSMConnectorType.BMC_HELIX.value,
+            ITSMConnectorType.IVANTI.value,
+            ITSMConnectorType.SELF_ITSM.value,
+        ):
+            ok_url, _ = validate_connector_url(conn.base_url, require_dns_check=False)
+            if ok_url:
+                mapping_cfg = conn.field_mapping or ITSM_PRESET_TEMPLATES.get(conn.connector_type, {})
+                auth_cfg = _parse_auth_config(conn)
+                try:
+                    clean_ticket = _validate_ticket_no(execution.itsm_ticket_id)
+                    async with create_safe_async_client(timeout=10.0) as client:
+                        if conn.connector_type == ITSMConnectorType.BMC_HELIX.value:
+                            headers = await _acquire_bmc_helix_headers(client, conn.base_url, auth_cfg)
+                            wl_form = str(mapping_cfg.get("worklog_form") or "CHG:WorkLog").strip()
+                            fm = mapping_cfg.get("field_mapping") or {}
+                            id_field = str(fm.get("ticket_id") or "Infrastructure Change ID")
+                            sum_field = str(mapping_cfg.get("worklog_summary_field") or "Description")
+                            det_field = str(mapping_cfg.get("worklog_detail_field") or "Detailed Description")
+                            base_clean = conn.base_url.rstrip("/")
+                            entry_prefix = base_clean if "/api/arsys/" in base_clean else f"{base_clean}/api/arsys/v1"
+                            resp = await client.post(
+                                f"{entry_prefix}/entry/{wl_form}",
+                                headers=headers,
+                                json={
+                                    "values": {
+                                        id_field: clean_ticket,
+                                        sum_field: summary,
+                                        det_field: detail[:4000],
+                                        "Work Log Type": "General Information",
+                                    }
+                                },
+                            )
+                            if resp.status_code < 300:
+                                wrote = True
+                        elif conn.connector_type == ITSMConnectorType.IVANTI.value:
+                            headers = _build_ivanti_headers(auth_cfg)
+                            wl_ep = str(
+                                mapping_cfg.get("worklog_endpoint") or "/api/odata/businessobject/journal__notess"
+                            ).strip("/")
+                            resp = await client.post(
+                                f"{conn.base_url.rstrip('/')}/{wl_ep}",
+                                headers=headers,
+                                json={
+                                    "ParentLink_Category": "Change",
+                                    "ChangeNumber": clean_ticket,
+                                    "Subject": summary,
+                                    "NotesBody": detail[:4000],
+                                },
+                            )
+                            if resp.status_code < 300:
+                                wrote = True
+                        elif conn.connector_type == ITSMConnectorType.SELF_ITSM.value:
+                            headers = {"Accept": "application/json", "Content-Type": "application/json"}
+                            if auth_cfg.get("token"):
+                                headers["Authorization"] = f"Bearer {auth_cfg['token']}"
+                            wl_ep = str(
+                                mapping_cfg.get("worklog_endpoint") or "/api/v1/changes/{ticket_id}/worklogs"
+                            ).format(ticket_id=quote(clean_ticket, safe=""))
+                            resp = await client.post(
+                                f"{conn.base_url.rstrip('/')}/{wl_ep.lstrip('/')}",
+                                headers=headers,
+                                json={
+                                    "execution_id": str(execution.id),
+                                    "status": execution.status,
+                                    "summary": summary,
+                                    "detail": detail[:4000],
+                                },
+                            )
+                            if resp.status_code < 300:
+                                wrote = True
+                except Exception as exc:
+                    logger.warning("External ITSM auto-writeback failed (%s)", type(exc).__name__)
 
     if execution.callback_url:
         connector: ITSMConnector | None = None
@@ -604,7 +626,7 @@ async def writeback_execution_worklog(
             return wrote
         try:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
-                await client.post(
+                cb_resp = await client.post(
                     execution.callback_url,
                     json={
                         "execution_id": str(execution.id),
@@ -614,6 +636,7 @@ async def writeback_execution_worklog(
                         "detail": detail[:4000],
                     },
                 )
+                ensure_safe_http_response(cb_resp)
             wrote = True
         except Exception as exc:
             logger.warning("ITSM callback POST failed (%s)", type(exc).__name__)

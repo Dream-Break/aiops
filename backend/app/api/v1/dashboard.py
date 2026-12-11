@@ -14,7 +14,7 @@ from app.models.copilot import AIChatSession
 from app.models.execution import ExecutionStatus, JobExecution
 from app.models.mcp import AlertStatus, MCPConnector, UnifiedAlert
 from app.models.script import ScriptAsset, ScriptStatus, ScriptVersion
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.models.workflow import WorkflowTemplate
 from app.schemas.asset import HostOut
 from app.schemas.dashboard import (
@@ -29,7 +29,7 @@ router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
 @router.get("/summary", response_model=DashboardSummaryResponse)
 async def get_dashboard_summary(
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DashboardSummaryResponse:
     hosts = list(
@@ -155,21 +155,23 @@ async def get_dashboard_summary(
         "firing_alerts": firing_alerts_count,
     }
 
-    recent_audit_rows = list(
-        (await db.execute(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(10))).scalars().all()
-    )
-    recent_activities = [
-        {
-            "id": str(a.id),
-            "actor_name": a.actor_name,
-            "action": a.action,
-            "resource_type": a.resource_type,
-            "env_tag": a.env_tag,
-            "risk_level": a.risk_level,
-            "created_at": a.created_at.isoformat(),
-        }
-        for a in recent_audit_rows
-    ]
+    recent_activities: list[dict] = []
+    if current_user.role in (UserRole.ADMIN.value, UserRole.AUDITOR.value, UserRole.REVIEWER.value):
+        recent_audit_rows = list(
+            (await db.execute(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(10))).scalars().all()
+        )
+        recent_activities = [
+            {
+                "id": str(a.id),
+                "actor_name": a.actor_name,
+                "action": a.action,
+                "resource_type": a.resource_type,
+                "env_tag": a.env_tag,
+                "risk_level": a.risk_level,
+                "created_at": a.created_at.isoformat(),
+            }
+            for a in recent_audit_rows
+        ]
 
     milestone_stages = [
         MilestoneStageItem(

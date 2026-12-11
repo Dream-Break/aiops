@@ -24,7 +24,7 @@ async def health_check(db: AsyncSession = Depends(get_db)) -> dict:
         "status": "ok" if (db_ok and redis_ok) else "degraded",
         "service": settings.APP_NAME,
         "version": settings.APP_VERSION,
-        "sprint": "V1.0-GA",
+        "sprint": "V2.0-B",
         "components": {
             "database": "ok" if db_ok else "error",
             "redis": "ok" if redis_ok else "error",

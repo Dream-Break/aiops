@@ -31,10 +31,19 @@ export const WebSSHTerminalDrawer: React.FC<WebSSHTerminalDrawerProps> = ({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const resizeHandlerRef = useRef<(() => void) | null>(null);
 
   const cleanupConnection = () => {
+    if (resizeHandlerRef.current) {
+      window.removeEventListener("resize", resizeHandlerRef.current);
+      resizeHandlerRef.current = null;
+    }
     if (wsRef.current) {
       try {
+        wsRef.current.onopen = null;
+        wsRef.current.onmessage = null;
+        wsRef.current.onclose = null;
+        wsRef.current.onerror = null;
         wsRef.current.close();
       } catch {
         // ignore
@@ -166,8 +175,8 @@ export const WebSSHTerminalDrawer: React.FC<WebSSHTerminalDrawerProps> = ({
             );
           }
         };
+        resizeHandlerRef.current = handleResize;
         window.addEventListener("resize", handleResize);
-        return () => window.removeEventListener("resize", handleResize);
       } catch (err) {
         message.error(getErrorMessage(err, "申请 WebSSH 终端会话失败"));
         setStatusLabel("closed");

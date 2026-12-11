@@ -72,6 +72,7 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
 
 async def test_llm_provider_connection(provider: LLMProvider) -> dict[str, Any]:
     start = time.perf_counter()
+    client = None
     try:
         api_key = _resolve_provider_api_key(provider)
         client = AsyncOpenAI(
@@ -101,6 +102,12 @@ async def test_llm_provider_connection(provider: LLMProvider) -> dict[str, Any]:
             "latency_ms": elapsed,
             "message": f"模型网关连接失败（{type(exc).__name__}）：请检查 Base URL、模型名称与 API Key 配置",
         }
+    finally:
+        if client is not None and hasattr(client, "close"):
+            try:
+                await client.close()
+            except Exception:
+                pass
 
 
 def _build_mock_generated_script(
@@ -332,6 +339,7 @@ async def generate_context_script(
             f"Access mode: {access_mode}\n"
             f"User requirement:\n{requirement}\n"
         )
+        client = None
         try:
             client = AsyncOpenAI(
                 base_url=provider.base_url.rstrip("/"),
@@ -379,6 +387,12 @@ async def generate_context_script(
             logger.warning("LLM script generation failed (%s), falling back to mock mode", type(exc).__name__)
             mode = "mock_fallback"
             fallback_reason = f"模型网关调用失败（{type(exc).__name__}），已自动降级为内置离线上下文生成模式"
+        finally:
+            if client is not None and hasattr(client, "close"):
+                try:
+                    await client.close()
+                except Exception:
+                    pass
 
     if generated is None:
         generated = _build_mock_generated_script(
@@ -522,6 +536,7 @@ async def audit_script_version(
             f"Main Script:\n```\n{version.content}\n```\n\n"
             f"Rollback Script:\n```\n{version.rollback_content or '(none)'}\n```"
         )
+        client = None
         try:
             client = AsyncOpenAI(
                 base_url=provider.base_url.rstrip("/"),
@@ -575,6 +590,12 @@ async def audit_script_version(
             logger.warning("LLM audit failed (%s), falling back to rule-based auditor", type(exc).__name__)
             mode = "mock_fallback"
             fallback_reason = f"模型网关调用失败（{type(exc).__name__}），已自动切换为确定性规则增强审计模式"
+        finally:
+            if client is not None and hasattr(client, "close"):
+                try:
+                    await client.close()
+                except Exception:
+                    pass
 
     if report is None:
         report = _build_rule_based_audit_report(
@@ -853,6 +874,7 @@ async def generate_nl_workflow(
             f"published_scripts:\n{json.dumps(script_catalog, ensure_ascii=False)}\n"
             f"mcp_tools:\n{json.dumps(mcp_catalog, ensure_ascii=False)}\n"
         )
+        client = None
         try:
             client = AsyncOpenAI(
                 base_url=provider.base_url.rstrip("/"),
@@ -879,6 +901,12 @@ async def generate_nl_workflow(
             logger.warning("LLM NL-to-DAG failed (%s), falling back to deterministic builder", type(exc).__name__)
             mode = "mock_fallback"
             fallback_reason = f"模型网关调用失败（{type(exc).__name__}），已自动切换为离线确定性编排组装模式"
+        finally:
+            if client is not None and hasattr(client, "close"):
+                try:
+                    await client.close()
+                except Exception:
+                    pass
 
     if candidate_dag is None:
         candidate_dag, offline_warns = _build_offline_nl_dag(
@@ -1207,6 +1235,7 @@ async def analyze_execution_failure(
             f"Target Env: {execution.target_env} | Status: {execution.status}\n"
             f"Sanitized Failure Samples:\n{json.dumps(sanitized_samples, ensure_ascii=False)}"
         )
+        client = None
         try:
             client = AsyncOpenAI(
                 base_url=provider.base_url.rstrip("/"),
@@ -1239,6 +1268,12 @@ async def analyze_execution_failure(
             logger.warning("LLM failure clustering failed (%s), using deterministic clusterer", type(exc).__name__)
             mode = "mock_fallback"
             fallback_reason = f"模型网关调用失败（{type(exc).__name__}），已自动切换为离线确定性错误模式聚类"
+        finally:
+            if client is not None and hasattr(client, "close"):
+                try:
+                    await client.close()
+                except Exception:
+                    pass
 
     if analysis is None:
         buckets: dict[str, dict[str, Any]] = {}

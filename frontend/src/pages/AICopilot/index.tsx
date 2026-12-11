@@ -61,6 +61,7 @@ export const AICopilotPage: React.FC = () => {
     sending,
     selectSession,
     startNewSession,
+    clearSession,
     sendMessage,
   } = useCopilot();
 
@@ -132,11 +133,19 @@ export const AICopilotPage: React.FC = () => {
   };
 
   const handleDeleteSession = async (id: string) => {
-    await copilotApi.deleteSession(id);
-    setSessions((prev) => prev.filter((s) => s.id !== id));
-    if (activeSession?.id === id) {
+    try {
+      await copilotApi.deleteSession(id);
       const remaining = sessions.filter((s) => s.id !== id);
-      if (remaining.length > 0) await selectSession(remaining[0]);
+      setSessions(remaining);
+      if (activeSession?.id === id) {
+        if (remaining.length > 0) {
+          await selectSession(remaining[0]);
+        } else {
+          clearSession();
+        }
+      }
+    } catch (err) {
+      message.error(getErrorMessage(err, "删除会话失败"));
     }
   };
 

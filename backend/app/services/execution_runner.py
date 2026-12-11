@@ -16,6 +16,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.database import AsyncSessionLocal
 from app.core.redis import get_redis
+from app.core.security import decrypt_secret, encrypt_secret
 from app.models.asset import EnvTag, Host, OsFamily
 from app.models.execution import ExecutionHostTask, ExecutionStatus, JobExecution, TriggerSource
 from app.models.script import ScriptStatus, ScriptVersion
@@ -52,6 +53,8 @@ _running_tasks: dict[str, asyncio.Task] = {}
 _local_subscribers: dict[str, set[asyncio.Queue]] = defaultdict(set)
 # Local fallback ticket store when Redis is unreachable in tests
 _local_ws_tickets: dict[str, tuple[float, dict[str, str]]] = {}
+# Local encrypted raw-inputs store for paused DAG executions when Redis is unreachable
+_local_raw_inputs: dict[str, tuple[float, str, str]] = {}
 # Short circuit-breaker timestamp when Redis is temporarily unreachable
 _redis_down_until: float = 0.0
 
@@ -60,14 +63,64 @@ def _channel_name(execution_id: str) -> str:
     return f"exec:events:{execution_id}"
 
 
+async def store_execution_raw_inputs(execution_id: str, raw_inputs: dict[str, Any] | None) -> None:
+    if not raw_inputs:
+        return
+    now = time.time()
+    for k in [ek for ek, (exp, _, _) in _local_raw_inputs.items() if exp < now]:
+        _local_raw_inputs.pop(k, None)
+    cipher, nonce = encrypt_secret(json.dumps(raw_inputs, ensure_ascii=False))
+    payload = json.dumps({"c": cipher, "n": nonce})
+    try:
+        r = get_redis()
+        await r.setex(f"exec:raw_inputs:{execution_id}", 86400, payload)
+    except Exception:
+        _local_raw_inputs[execution_id] = (now + 86400, cipher, nonce)
+
+
+async def load_execution_raw_inputs(execution_id: str) -> dict[str, Any] | None:
+    cipher = nonce = None
+    try:
+        r = get_redis()
+        raw = await r.get(f"exec:raw_inputs:{execution_id}")
+        if raw:
+            parsed = json.loads(raw)
+            cipher, nonce = parsed.get("c"), parsed.get("n")
+    except Exception:
+        pass
+    if not cipher or not nonce:
+        item = _local_raw_inputs.get(execution_id)
+        if item and item[0] >= time.time():
+            cipher, nonce = item[1], item[2]
+    if not cipher or not nonce:
+        return None
+    try:
+        data = json.loads(decrypt_secret(cipher, nonce))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+async def clear_execution_raw_inputs(execution_id: str) -> None:
+    _local_raw_inputs.pop(execution_id, None)
+    try:
+        r = get_redis()
+        await r.delete(f"exec:raw_inputs:{execution_id}")
+    except Exception:
+        pass
+
+
 async def issue_ws_ticket(execution_id: str, user_id: str) -> str:
+    now = time.time()
+    for k in [tk for tk, (exp, _) in _local_ws_tickets.items() if exp < now]:
+        _local_ws_tickets.pop(k, None)
     ticket = secrets.token_urlsafe(32)
     payload = {"execution_id": execution_id, "user_id": user_id}
     try:
         r = get_redis()
         await r.setex(f"ws:ticket:{ticket}", 60, json.dumps(payload))
     except Exception:
-        _local_ws_tickets[ticket] = (time.time() + 60, payload)
+        _local_ws_tickets[ticket] = (now + 60, payload)
     return ticket
 
 
@@ -78,10 +131,16 @@ async def consume_ws_ticket(ticket: str, expected_execution_id: str) -> dict[str
     try:
         r = get_redis()
         key = f"ws:ticket:{ticket}"
-        raw = await r.get(key)
-        if raw:
-            await r.delete(key)
+        if hasattr(r, "getdel"):
+            raw = await r.getdel(key)
+        else:
+            raw = await r.get(key)
+            if raw:
+                await r.delete(key)
     except Exception:
+        raw = None
+
+    if not raw:
         item = _local_ws_tickets.pop(ticket, None)
         if item and item[0] >= time.time():
             raw = json.dumps(item[1])
@@ -122,7 +181,11 @@ def subscribe_local(execution_id: str) -> asyncio.Queue:
 
 
 def unsubscribe_local(execution_id: str, q: asyncio.Queue) -> None:
-    _local_subscribers[execution_id].discard(q)
+    subs = _local_subscribers.get(execution_id)
+    if subs is not None:
+        subs.discard(q)
+        if not subs:
+            _local_subscribers.pop(execution_id, None)
 
 
 def register_running_task(execution_id: str, task: asyncio.Task) -> None:
@@ -739,9 +802,11 @@ async def run_workflow_dag_execution(
                 await db.commit()
 
             rb_rendered = RenderedScript(language=ver.asset.language, content=rb_text, sha256=rb_sha)
-            rb_outcomes = await asyncio.gather(
-                *[
-                    _execute_host_task(
+            rb_sem = asyncio.Semaphore(10)
+
+            async def _run_rb_one(tid: uuid.UUID):
+                async with rb_sem:
+                    return await _execute_host_task(
                         session_factory=session_factory,
                         execution_id=execution_id,
                         task_id=tid,
@@ -750,9 +815,8 @@ async def run_workflow_dag_execution(
                         secret_values=rb_secrets,
                         operator_ctx=operator_ctx,
                     )
-                    for tid in rb_task_ids
-                ]
-            )
+
+            rb_outcomes = await asyncio.gather(*[_run_rb_one(tid) for tid in rb_task_ids])
             rb_ok = len(rb_outcomes) > 0 and all(o[0] for o in rb_outcomes)
             async with session_factory() as db:
                 await record_audit(
@@ -938,9 +1002,11 @@ async def run_workflow_dag_execution(
                             task_ids.append(ht.id)
                         await db.commit()
 
-                    outcomes = await asyncio.gather(
-                        *[
-                            _execute_host_task(
+                    dag_sem = asyncio.Semaphore(10)
+
+                    async def _run_batch_one(tid: uuid.UUID):
+                        async with dag_sem:
+                            return await _execute_host_task(
                                 session_factory=session_factory,
                                 execution_id=execution_id,
                                 task_id=tid,
@@ -949,9 +1015,8 @@ async def run_workflow_dag_execution(
                                 secret_values=secret_vals,
                                 operator_ctx=operator_ctx,
                             )
-                            for tid in task_ids
-                        ]
-                    )
+
+                    outcomes = await asyncio.gather(*[_run_batch_one(tid) for tid in task_ids])
                     for hid in batch_id_strs:
                         if hid not in executed_host_ids:
                             executed_host_ids.append(hid)
@@ -963,7 +1028,7 @@ async def run_workflow_dag_execution(
                             merged_stdout_parts.append(o[2])
                         merged_outputs.update(o[3])
                     if outcomes:
-                        last_exit = outcomes[0][1]
+                        last_exit = 0 if all(o[1] == 0 for o in outcomes) else next(o[1] for o in outcomes if o[1] != 0)
 
                     if not batch_ok:
                         node_ok = False
@@ -1022,9 +1087,11 @@ async def run_workflow_dag_execution(
                     await db.commit()
                 executed_host_ids = [str(h.id) for h in ordered_hosts]
 
-                outcomes = await asyncio.gather(
-                    *[
-                        _execute_host_task(
+                dag_sem = asyncio.Semaphore(10)
+
+                async def _run_node_one(tid: uuid.UUID):
+                    async with dag_sem:
+                        return await _execute_host_task(
                             session_factory=session_factory,
                             execution_id=execution_id,
                             task_id=tid,
@@ -1033,15 +1100,17 @@ async def run_workflow_dag_execution(
                             secret_values=secret_vals,
                             operator_ctx=operator_ctx,
                         )
-                        for tid in task_ids
-                    ]
-                )
+
+                outcomes = await asyncio.gather(*[_run_node_one(tid) for tid in task_ids])
                 node_ok = len(outcomes) > 0 and all(o[0] for o in outcomes)
                 for o in outcomes:
                     if o[2]:
                         merged_stdout_parts.append(o[2])
                     merged_outputs.update(o[3])
-                last_exit = outcomes[0][1] if outcomes else -1
+                if outcomes:
+                    last_exit = 0 if all(o[1] == 0 for o in outcomes) else next(o[1] for o in outcomes if o[1] != 0)
+                else:
+                    last_exit = -1
 
             merged_stdout = "\n".join(merged_stdout_parts)
             node_states[nid]["status"] = ExecutionStatus.SUCCESS.value if node_ok else ExecutionStatus.FAILED.value
@@ -1223,12 +1292,14 @@ async def run_workflow_dag_execution(
             exec_id_str,
             {"type": "execution_finished", "status": final_status, "node_states": node_states},
         )
+        await clear_execution_raw_inputs(exec_id_str)
     except asyncio.CancelledError:
         async with session_factory() as db:
             ex = (await db.execute(select(JobExecution).where(JobExecution.id == execution_id))).scalar_one()
             ex.status = ExecutionStatus.CANCELLED.value
             ex.finished_at = datetime.now(timezone.utc)
             await db.commit()
+        await clear_execution_raw_inputs(exec_id_str)
         await publish_execution_event(exec_id_str, {"type": "execution_finished", "status": ExecutionStatus.CANCELLED.value})
     except Exception as exc:
         logger.exception("DAG runner error for %s: %s", execution_id, type(exc).__name__)
@@ -1237,4 +1308,5 @@ async def run_workflow_dag_execution(
             ex.status = ExecutionStatus.FAILED.value
             ex.finished_at = datetime.now(timezone.utc)
             await db.commit()
+        await clear_execution_raw_inputs(exec_id_str)
         await publish_execution_event(exec_id_str, {"type": "execution_finished", "status": ExecutionStatus.FAILED.value})

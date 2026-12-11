@@ -802,6 +802,7 @@ export const ScriptsPage: React.FC = () => {
             options={[
               { label: "全部", value: "ALL" },
               { label: "巡检", value: "inspection" },
+              { label: "排障", value: "diagnosis" },
               { label: "变更", value: "change" },
               { label: "修复", value: "remediation" },
             ]}
@@ -1778,7 +1779,7 @@ export const ScriptsPage: React.FC = () => {
                       language={aiResult.language}
                       readOnly
                       height={260}
-                      findings={aiResult.static_scan_result.findings}
+                      findings={aiResult.static_scan_result.findings.filter((f) => f.target !== "rollback")}
                     />
                   ),
                 },
@@ -1791,6 +1792,7 @@ export const ScriptsPage: React.FC = () => {
                       language={aiResult.language}
                       readOnly
                       height={260}
+                      findings={aiResult.static_scan_result.findings.filter((f) => f.target === "rollback")}
                     />
                   ),
                 },
@@ -1863,7 +1865,8 @@ export const ScriptsPage: React.FC = () => {
                     (tplOs === "ALL" || t.os_family === tplOs) &&
                     (!tplKeyword.trim() ||
                       t.title.toLowerCase().includes(tplKeyword.trim().toLowerCase()) ||
-                      t.description.toLowerCase().includes(tplKeyword.trim().toLowerCase())),
+                      t.description.toLowerCase().includes(tplKeyword.trim().toLowerCase()) ||
+                      t.tags.some((tg) => tg.toLowerCase().includes(tplKeyword.trim().toLowerCase()))),
                 )
                 .map((t) => {
                   const active = previewTpl?.key === t.key;

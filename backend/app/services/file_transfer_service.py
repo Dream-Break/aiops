@@ -2,6 +2,7 @@ import hashlib
 import posixpath
 import re
 import shlex
+import stat
 import time
 from datetime import datetime, timezone
 from urllib.parse import unquote
@@ -94,6 +95,20 @@ def is_sensitive_fetch_path(normalized_path: str) -> str | None:
     return None
 
 
+def is_sensitive_upload_path(normalized_path: str) -> str | None:
+    """Block overwriting critical auth, sudoers, or SSH trust files via SFTP distribute."""
+    low = normalized_path.lower()
+    if low in _SENSITIVE_EXACT_PATHS or low == "/etc/passwd" or low.startswith("/etc/sudoers.d/"):
+        return f"禁止通过文件分发覆写系统高敏认证文件 ({normalized_path})"
+    if low == "/root/.ssh" or low.startswith("/root/.ssh/") or "/.ssh/" in low:
+        return f"禁止通过文件分发修改 SSH 密钥与信任目录 ({normalized_path})"
+    base = posixpath.basename(low)
+    for tok in _SENSITIVE_NAME_TOKENS:
+        if tok in base:
+            return f"禁止通过文件分发覆写私钥或授权密钥文件 ({base})"
+    return None
+
+
 async def sftp_upload_to_host(
     *,
     target: TargetHost,
@@ -115,6 +130,18 @@ async def sftp_upload_to_host(
             await conn.run(f"mkdir -p {shlex.quote(parent_dir)}", check=False, timeout=5)
 
         async with conn.start_sftp_client() as sftp:
+            if parent_dir:
+                try:
+                    real_parent = await sftp.realpath(parent_dir)
+                    real_target = posixpath.normpath(posixpath.join(real_parent, posixpath.basename(remote_path)))
+                    sens_real = is_sensitive_upload_path(real_target)
+                    if sens_real is not None:
+                        raise SensitivePathBlockedError(real_target, f"软链接真实目标敏感拦截：{sens_real}")
+                except SensitivePathBlockedError:
+                    raise
+                except Exception:
+                    pass
+
             if backup_if_exists:
                 try:
                     await sftp.stat(remote_path)
@@ -131,13 +158,25 @@ async def sftp_upload_to_host(
                 await f.write(content)
             await sftp.chmod(remote_path, int(file_mode, 8))
 
-        sha_proc = await conn.run(f"sha256sum {shlex.quote(remote_path)}", check=False, timeout=8)
+        quoted_path = shlex.quote(remote_path)
+        sha_proc = await conn.run(f"sha256sum {quoted_path}", check=False, timeout=8)
         remote_sha = ""
         if sha_proc.exit_status == 0 and sha_proc.stdout:
             remote_sha = sha_proc.stdout.strip().split()[0]
         else:
-            # Fallback compute from local payload hash check via python3
-            remote_sha = hashlib.sha256(content).hexdigest()
+            py_sha_proc = await conn.run(
+                f"python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], \"rb\").read()).hexdigest())' {quoted_path}",
+                check=False,
+                timeout=8,
+            )
+            if py_sha_proc.exit_status == 0 and py_sha_proc.stdout:
+                remote_sha = py_sha_proc.stdout.strip().split()[0]
+            else:
+                shasum_proc = await conn.run(f"shasum -a 256 {quoted_path}", check=False, timeout=8)
+                if shasum_proc.exit_status == 0 and shasum_proc.stdout:
+                    remote_sha = shasum_proc.stdout.strip().split()[0]
+                else:
+                    raise RuntimeError("远端主机缺少 sha256sum/python3/shasum，无法完成远端文件 SHA-256 完整性校验")
 
     duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
     return {
@@ -167,6 +206,12 @@ async def sftp_fetch_from_host(
                 raise SensitivePathBlockedError(norm_real, f"软链接真实目标敏感拦截：{real_sensitive}")
 
             attrs = await sftp.stat(norm_real)
+            perms = getattr(attrs, "permissions", None)
+            if perms is not None and not stat.S_ISREG(perms):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"远端路径 [{norm_real}] 不是常规文件（目录/管道/设备文件禁止拉取）",
+                )
             size = int(getattr(attrs, "size", 0) or 0)
             if size > MAX_TRANSFER_FILE_BYTES:
                 raise HTTPException(

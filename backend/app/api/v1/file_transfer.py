@@ -25,10 +25,12 @@ from app.schemas.file_transfer import FileFetchRequest, FileTransferJobOut
 from app.services.audit_service import record_audit
 from app.services.execution_guard import highest_env_tag
 from app.services.executor import LocalVaultProvider, TargetHost, UserContext
+from app.services.executor.local_vault import CredentialResolutionError
 from app.services.file_transfer_service import (
     MAX_TRANSFER_FILE_BYTES,
     SensitivePathBlockedError,
     is_sensitive_fetch_path,
+    is_sensitive_upload_path,
     sftp_fetch_from_host,
     sftp_upload_to_host,
     validate_file_mode,
@@ -114,6 +116,26 @@ async def distribute_file_batch(
     norm_path = validate_remote_path(remote_path)
     norm_mode = validate_file_mode(file_mode)
     parsed_host_ids = _parse_host_ids(host_ids)
+    ip = _client_ip(request)
+
+    sensitive_upload_reason = is_sensitive_upload_path(norm_path)
+    if sensitive_upload_reason is not None:
+        await record_audit(
+            db,
+            actor_id=current_user.id,
+            actor_name=current_user.username,
+            action="FILE_DISTRIBUTE_SENSITIVE_BLOCKED",
+            resource_type="file_transfer",
+            resource_id=norm_path,
+            risk_level="CRITICAL",
+            detail={"remote_path": norm_path, "reason": sensitive_upload_reason},
+            client_ip=ip,
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"安全高危拦截：{sensitive_upload_reason}（已上报 CRITICAL 安全审计）",
+        )
 
     payload_bytes = await file.read(MAX_TRANSFER_FILE_BYTES + 1)
     if len(payload_bytes) > MAX_TRANSFER_FILE_BYTES:
@@ -146,7 +168,6 @@ async def distribute_file_batch(
                 detail="itsm_connector_id 格式无效",
             ) from exc
     gate_snapshot = None
-    ip = _client_ip(request)
     if prd_hosts:
         gate = await verify_change_gate(
             db,
@@ -209,11 +230,14 @@ async def distribute_file_batch(
             os_family=h.os_family,
             env_tag=h.env_tag,
         )
-        cred = await vault.resolve(
-            str(h.credential_id),
-            target,
-            UserContext(user_id=str(current_user.id), username=current_user.username, role=current_user.role),
-        )
+        try:
+            cred = await vault.resolve(
+                str(h.credential_id),
+                target,
+                UserContext(user_id=str(current_user.id), username=current_user.username, role=current_user.role),
+            )
+        except CredentialResolutionError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"主机 {h.hostname} 凭证解密失败：{exc}") from exc
         resolved_targets.append((h, target, cred))
 
     sem = asyncio.Semaphore(5)
@@ -341,11 +365,14 @@ async def fetch_remote_file(
         os_family=host.os_family,
         env_tag=host.env_tag,
     )
-    cred = await LocalVaultProvider(db).resolve(
-        str(host.credential_id),
-        target,
-        UserContext(user_id=str(current_user.id), username=current_user.username, role=current_user.role),
-    )
+    try:
+        cred = await LocalVaultProvider(db).resolve(
+            str(host.credential_id),
+            target,
+            UserContext(user_id=str(current_user.id), username=current_user.username, role=current_user.role),
+        )
+    except CredentialResolutionError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"主机 {host.hostname} 凭证解密失败：{exc}") from exc
 
     try:
         res = await sftp_fetch_from_host(target=target, cred=cred, remote_path=norm_path)

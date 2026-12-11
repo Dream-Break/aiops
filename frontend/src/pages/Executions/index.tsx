@@ -15,6 +15,7 @@ import {
 import {
   Alert,
   App,
+  AutoComplete,
   Badge,
   Button,
   Card,
@@ -773,15 +774,19 @@ export const ExecutionsPage: React.FC = () => {
             >
               <Space.Compact style={{ width: "100%", marginBottom: 10 }}>
                 <Form.Item name="itsm_ticket_id" noStyle rules={[{ required: true, message: "请输入变更单号" }]}>
-                  <Select
-                    showSearch
+                  <AutoComplete
                     allowClear
-                    placeholder="选择演练变更单或输入单号（如 CHG20261209001）"
+                    placeholder="选择演练变更单或直接输入真实 ITSM 单号（如 CHG20261209001）"
                     style={{ width: "calc(100% - 120px)" }}
                     options={mockTickets.map((t) => ({
                       label: `${t.ticket_no} · [${t.status}] ${t.title}`,
                       value: t.ticket_no,
                     }))}
+                    filterOption={(inputValue, option) =>
+                      String(option?.label ?? option?.value ?? "")
+                        .toLowerCase()
+                        .includes(inputValue.toLowerCase())
+                    }
                   />
                 </Form.Item>
                 <Button

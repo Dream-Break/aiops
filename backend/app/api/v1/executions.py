@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.database import get_db, get_session_factory
-from app.core.redis import get_redis
+from app.core.redis import create_pubsub_redis
 from app.core.security import get_current_user, require_roles
 from app.models.asset import EnvTag, Host
 from app.models.execution import (
@@ -43,6 +43,7 @@ from app.services.execution_runner import (
     cancel_running_execution,
     consume_ws_ticket,
     issue_ws_ticket,
+    load_execution_raw_inputs,
     publish_execution_event,
     register_running_task,
     run_single_script_execution,
@@ -589,13 +590,14 @@ async def approve_dag_node(
         launcher_id = str(meta.get("launcher_id") or "")
         launcher_username = str(meta.get("launcher_username") or current_user.username)
         launcher_role = str(meta.get("launcher_role") or current_user.role)
+        restored_inputs = await load_execution_raw_inputs(str(ex.id))
         bg_task = asyncio.create_task(
             run_workflow_dag_execution(
                 execution_id=ex.id,
                 operator_ctx=UserContext(
                     user_id=launcher_id, username=launcher_username, role=launcher_role
                 ),
-                raw_inputs=ex.input_params or {},
+                raw_inputs=restored_inputs if restored_inputs is not None else (ex.input_params or {}),
                 override_host_ids=restored_override_ids,
                 session_factory=session_factory,
             )
@@ -689,14 +691,15 @@ async def execution_log_websocket(
         await websocket.close(code=1000)
         return
 
-    # 2. Stream live events via Redis Pub/Sub (with local queue fallback)
-    local_q = subscribe_local(execution_id)
+    # 2. Stream live events via dedicated Pub/Sub Redis client (no read timeout), fallback to local queue
+    local_q: asyncio.Queue | None = None
     pubsub = None
+    pubsub_client = None
     redis_task: asyncio.Task | None = None
     try:
         try:
-            r = get_redis()
-            pubsub = r.pubsub()
+            pubsub_client = create_pubsub_redis()
+            pubsub = pubsub_client.pubsub()
             await pubsub.subscribe(f"exec:events:{execution_id}")
 
             async def _redis_reader() -> None:
@@ -719,7 +722,8 @@ async def execution_log_websocket(
         except WebSocketDisconnect:
             pass
         except Exception:
-            # Fallback to local queue stream when Redis isn't reachable
+            # Fallback to local queue stream only when Redis isn't reachable (avoids duplicate replay)
+            local_q = subscribe_local(execution_id)
             while True:
                 data_str = await local_q.get()
                 await websocket.send_text(data_str)
@@ -740,4 +744,10 @@ async def execution_log_websocket(
                 await pubsub.aclose()
             except Exception:
                 pass
-        unsubscribe_local(execution_id, local_q)
+        if pubsub_client is not None:
+            try:
+                await pubsub_client.aclose()
+            except Exception:
+                pass
+        if local_q is not None:
+            unsubscribe_local(execution_id, local_q)

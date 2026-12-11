@@ -564,7 +564,9 @@ async def seed_database() -> None:
             ]
             for al in demo_alerts:
                 exists_al = (
-                    await db.execute(select(UnifiedAlert).where(UnifiedAlert.fingerprint == al["fingerprint"]))
+                    await db.execute(
+                        select(UnifiedAlert).where(UnifiedAlert.fingerprint == al["fingerprint"]).limit(1)
+                    )
                 ).scalar_one_or_none()
                 if exists_al is None:
                     db.add(
@@ -832,7 +834,7 @@ async def seed_database() -> None:
             if sched_job is not None:
                 existing_rep = (
                     await db.execute(
-                        select(InspectionReport).where(InspectionReport.scheduled_job_id == sched_job.id)
+                        select(InspectionReport).where(InspectionReport.scheduled_job_id == sched_job.id).limit(1)
                     )
                 ).scalar_one_or_none()
                 if existing_rep is None:

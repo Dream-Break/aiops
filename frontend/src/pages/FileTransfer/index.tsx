@@ -11,6 +11,7 @@ import {
 import {
   Alert,
   App,
+  AutoComplete,
   Button,
   Card,
   Descriptions,
@@ -98,7 +99,7 @@ export const FileTransferPage: React.FC = () => {
   const handleDistribute = async () => {
     try {
       const vals = await distForm.validateFields();
-      const rawFile = fileList[0]?.originFileObj;
+      const rawFile = fileList[0]?.originFileObj ?? (fileList[0] as unknown as File | undefined);
       if (!rawFile) {
         message.warning("请先选择要分发的本地文件（上限 20MB）");
         return;
@@ -254,7 +255,16 @@ export const FileTransferPage: React.FC = () => {
                       maxCount={1}
                       fileList={fileList}
                       beforeUpload={(file) => {
-                        setFileList([file as unknown as UploadFile]);
+                        setFileList([
+                          {
+                            uid: file.uid,
+                            name: file.name,
+                            size: file.size,
+                            type: file.type,
+                            status: "done",
+                            originFileObj: file,
+                          },
+                        ]);
                         return false;
                       }}
                       onRemove={() => setFileList([])}
@@ -318,14 +328,18 @@ export const FileTransferPage: React.FC = () => {
                         rules={[{ required: true, message: "PRD 分发必须关联已审批变更单" }]}
                         style={{ minWidth: 280 }}
                       >
-                        <Select
-                          showSearch
+                        <AutoComplete
                           allowClear
-                          placeholder="选择或输入变更单号"
+                          placeholder="选择演练变更单或直接输入真实 ITSM 变更单号"
                           options={tickets.map((t) => ({
                             label: `${t.ticket_no} (${t.status})`,
                             value: t.ticket_no,
                           }))}
+                          filterOption={(inputValue, option) =>
+                            String(option?.label ?? option?.value ?? "")
+                              .toLowerCase()
+                              .includes(inputValue.toLowerCase())
+                          }
                         />
                       </Form.Item>
                     )}

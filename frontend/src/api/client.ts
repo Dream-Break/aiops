@@ -29,7 +29,17 @@ apiClient.interceptors.request.use((config) => {
 
 apiClient.interceptors.response.use(
   (response) => response,
-  (error: AxiosError<{ detail?: string }>) => {
+  async (error: AxiosError<{ detail?: string }>) => {
+    if (error.response?.data instanceof Blob) {
+      try {
+        const txt = await error.response.data.text();
+        if (txt.trim().startsWith("{")) {
+          error.response.data = JSON.parse(txt) as { detail?: string };
+        }
+      } catch {
+        // ignore non-JSON blob error payload
+      }
+    }
     if (error.response?.status === 401 && !error.config?.url?.includes("/auth/login")) {
       setStoredToken(null);
       if (window.location.pathname !== "/login") {

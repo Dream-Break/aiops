@@ -1,5 +1,8 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { App } from "antd";
+import { getErrorMessage } from "../api/client";
 import { agentsApi, copilotApi } from "../api/endpoints";
+import { useAuth } from "./AuthContext";
 import type {
   AIAgent,
   AIChatMessage,
@@ -37,12 +40,15 @@ interface CopilotContextValue {
   openCopilotWithContext: (req: CopilotLaunchRequest) => Promise<void>;
   selectSession: (session: AIChatSession) => Promise<void>;
   startNewSession: (title?: string, agentId?: string | null) => Promise<AIChatSession>;
+  clearSession: () => void;
   sendMessage: (content: string) => Promise<void>;
 }
 
 const CopilotContext = createContext<CopilotContextValue | null>(null);
 
 export const CopilotProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { message } = App.useApp();
+  const { user } = useAuth();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [agents, setAgents] = useState<AIAgent[]>([]);
   const [activeAgent, setActiveAgent] = useState<AIAgent | null>(null);
@@ -54,6 +60,8 @@ export const CopilotProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [streamingText, setStreamingText] = useState("");
   const [streamingCards, setStreamingCards] = useState<CopilotActionCard[]>([]);
   const [streamingCitations, setStreamingCitations] = useState<KBCitationItem[]>([]);
+  const activeSessionIdRef = useRef<string | null>(null);
+  activeSessionIdRef.current = activeSession?.id ?? null;
 
   const refreshAgents = useCallback(async () => {
     try {
@@ -73,14 +81,35 @@ export const CopilotProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   useEffect(() => {
-    const tok = localStorage.getItem("aiops_access_token");
-    if (tok) {
+    // Reset session & chat history whenever authenticated user changes to prevent cross-user leakage
+    setDrawerOpen(false);
+    setActiveSession(null);
+    setMessages([]);
+    setAgents([]);
+    setActiveAgent(null);
+    setLiveSteps([]);
+    setStreamingText("");
+    setStreamingCards([]);
+    setStreamingCitations([]);
+    activeSessionIdRef.current = null;
+    if (user?.id) {
       void refreshAgents();
     }
-  }, [refreshAgents]);
+  }, [user?.id, refreshAgents]);
+
+  const clearSession = useCallback(() => {
+    activeSessionIdRef.current = null;
+    setActiveSession(null);
+    setMessages([]);
+    setLiveSteps([]);
+    setStreamingText("");
+    setStreamingCards([]);
+    setStreamingCitations([]);
+  }, []);
 
   const selectSession = useCallback(
     async (session: AIChatSession) => {
+      activeSessionIdRef.current = session.id;
       setActiveSession(session);
       if (session.agent_id && agents.length > 0) {
         const matched = agents.find((a) => a.id === session.agent_id);
@@ -88,7 +117,10 @@ export const CopilotProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       setLoadingMessages(true);
       try {
-        setMessages(await copilotApi.listMessages(session.id));
+        const loaded = await copilotApi.listMessages(session.id);
+        if (activeSessionIdRef.current === session.id) {
+          setMessages(loaded);
+        }
       } finally {
         setLoadingMessages(false);
       }
@@ -104,6 +136,7 @@ export const CopilotProvider: React.FC<{ children: React.ReactNode }> = ({ child
         context_type: "general",
         agent_id: targetAgentId,
       });
+      activeSessionIdRef.current = sess.id;
       setActiveSession(sess);
       setMessages([]);
       return sess;
@@ -111,101 +144,116 @@ export const CopilotProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [activeAgent],
   );
 
-  const _runStreamingTurn = useCallback(async (sess: AIChatSession, text: string) => {
-    const tempUserId = `temp-user-${Date.now()}`;
-    const optimisticUser: AIChatMessage = {
-      id: tempUserId,
-      session_id: sess.id,
-      role: "user",
-      content: text,
-      tool_calls: [],
-      action_cards: [],
-      kb_citations: [],
-      mode: "user",
-      model_name: "user",
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, optimisticUser]);
-    setSending(true);
-    setLiveSteps([]);
-    setStreamingText("");
-    setStreamingCards([]);
-    setStreamingCitations([]);
-
-    const stepHistory: Array<{
-      tool_id: string;
-      arguments: Record<string, unknown>;
-      ok: boolean;
-      duration_ms: number;
-      summary: string;
-    }> = [];
-    let accText = "";
-    let accCards: CopilotActionCard[] = [];
-    let accCitations: KBCitationItem[] = [];
-
-    try {
-      await copilotApi.streamMessage(sess.id, text, {
-        onToolStart: (ev) => {
-          setLiveSteps((prev) => [
-            ...prev.filter((s) => s.step !== ev.step),
-            { step: ev.step, tool_id: ev.tool_id, label: ev.label },
-          ]);
-        },
-        onToolDone: (ev) => {
-          setLiveSteps((prev) =>
-            prev.map((s) =>
-              s.step === ev.step
-                ? { ...s, ok: ev.ok, duration_ms: ev.duration_ms, summary: ev.summary }
-                : s,
-            ),
-          );
-          stepHistory.push({
-            tool_id: ev.tool_id,
-            arguments: {},
-            ok: ev.ok,
-            duration_ms: ev.duration_ms,
-            summary: ev.summary,
-          });
-        },
-        onToken: (ev) => {
-          accText += ev.delta;
-          setStreamingText(accText);
-        },
-        onCitations: (ev) => {
-          accCitations = ev.kb_citations || [];
-          setStreamingCitations(accCitations);
-        },
-        onCards: (ev) => {
-          accCards = ev.action_cards || [];
-          setStreamingCards(accCards);
-        },
-        onDone: (ev) => {
-          const finalAssistant: AIChatMessage = {
-            id: ev.assistant_message_id,
-            session_id: sess.id,
-            role: "assistant",
-            content: accText,
-            tool_calls: stepHistory,
-            action_cards: accCards,
-            kb_citations: accCitations,
-            mode: ev.mode,
-            model_name: ev.model_name,
-            created_at: ev.created_at || new Date().toISOString(),
-          };
-          setMessages((prev) => [
-            ...prev.map((m) => (m.id === tempUserId ? { ...m, id: ev.user_message_id } : m)),
-            finalAssistant,
-          ]);
-        },
-      });
-    } finally {
-      setSending(false);
+  const _runStreamingTurn = useCallback(
+    async (sess: AIChatSession, text: string) => {
+      const tempUserId = `temp-user-${Date.now()}`;
+      const optimisticUser: AIChatMessage = {
+        id: tempUserId,
+        session_id: sess.id,
+        role: "user",
+        content: text,
+        tool_calls: [],
+        action_cards: [],
+        kb_citations: [],
+        mode: "user",
+        model_name: "user",
+        created_at: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, optimisticUser]);
+      setSending(true);
       setLiveSteps([]);
       setStreamingText("");
       setStreamingCards([]);
       setStreamingCitations([]);
-    }
-  }, []);
+
+      const stepHistory: Array<{
+        tool_id: string;
+        arguments: Record<string, unknown>;
+        ok: boolean;
+        duration_ms: number;
+        summary: string;
+      }> = [];
+      let accText = "";
+      let accCards: CopilotActionCard[] = [];
+      let accCitations: KBCitationItem[] = [];
+
+      try {
+        await copilotApi.streamMessage(sess.id, text, {
+          onToolStart: (ev) => {
+            if (activeSessionIdRef.current !== sess.id) return;
+            setLiveSteps((prev) => [
+              ...prev.filter((s) => s.step !== ev.step),
+              { step: ev.step, tool_id: ev.tool_id, label: ev.label },
+            ]);
+          },
+          onToolDone: (ev) => {
+            stepHistory.push({
+              tool_id: ev.tool_id,
+              arguments: {},
+              ok: ev.ok,
+              duration_ms: ev.duration_ms,
+              summary: ev.summary,
+            });
+            if (activeSessionIdRef.current !== sess.id) return;
+            setLiveSteps((prev) =>
+              prev.map((s) =>
+                s.step === ev.step
+                  ? { ...s, ok: ev.ok, duration_ms: ev.duration_ms, summary: ev.summary }
+                  : s,
+              ),
+            );
+          },
+          onToken: (ev) => {
+            accText += ev.delta;
+            if (activeSessionIdRef.current === sess.id) {
+              setStreamingText(accText);
+            }
+          },
+          onCitations: (ev) => {
+            accCitations = ev.kb_citations || [];
+            if (activeSessionIdRef.current === sess.id) {
+              setStreamingCitations(accCitations);
+            }
+          },
+          onCards: (ev) => {
+            accCards = ev.action_cards || [];
+            if (activeSessionIdRef.current === sess.id) {
+              setStreamingCards(accCards);
+            }
+          },
+          onDone: (ev) => {
+            if (activeSessionIdRef.current !== sess.id) return;
+            const finalAssistant: AIChatMessage = {
+              id: ev.assistant_message_id,
+              session_id: sess.id,
+              role: "assistant",
+              content: accText,
+              tool_calls: stepHistory,
+              action_cards: accCards,
+              kb_citations: accCitations,
+              mode: ev.mode,
+              model_name: ev.model_name,
+              created_at: ev.created_at || new Date().toISOString(),
+            };
+            setMessages((prev) => [
+              ...prev.map((m) => (m.id === tempUserId ? { ...m, id: ev.user_message_id } : m)),
+              finalAssistant,
+            ]);
+          },
+        });
+      } catch (err) {
+        setMessages((prev) => prev.filter((m) => m.id !== tempUserId));
+        message.error(getErrorMessage(err, "AI 对话发送失败，请稍后重试"));
+      } finally {
+        setSending(false);
+        setLiveSteps([]);
+        setStreamingText("");
+        setStreamingCards([]);
+        setStreamingCitations([]);
+      }
+    },
+    [message],
+  );
 
   const sendMessage = useCallback(
     async (content: string) => {
@@ -276,6 +324,7 @@ export const CopilotProvider: React.FC<{ children: React.ReactNode }> = ({ child
         openCopilotWithContext,
         selectSession,
         startNewSession,
+        clearSession,
         sendMessage,
       }}
     >

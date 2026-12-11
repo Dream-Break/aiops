@@ -212,12 +212,26 @@ async def send_to_channel(
         sep = "&" if "?" in raw_url else "?"
         target_url = f"{raw_url}{sep}{urlencode(qparams)}"
 
+    st = NotificationLogStatus.SUCCESS.value
+    err = None
     try:
         async with create_safe_async_client(timeout=8.0) as client:
             resp = await client.post(target_url, json=payload)
             ensure_safe_http_response(resp)
-        st = NotificationLogStatus.SUCCESS.value
-        err = None
+            try:
+                body = resp.json()
+            except Exception:
+                body = None
+            if isinstance(body, dict):
+                code = body.get("errcode")
+                if code is None:
+                    code = body.get("code")
+                if code is None:
+                    code = body.get("StatusCode")
+                if isinstance(code, int) and code != 0:
+                    st = NotificationLogStatus.FAILED.value
+                    errmsg = str(body.get("errmsg") or body.get("msg") or body.get("StatusMessage") or "")[:120]
+                    err = f"平台返回业务错误码 {code}" + (f": {errmsg}" if errmsg else "")
     except Exception as exc:
         st = NotificationLogStatus.FAILED.value
         err = f"推送失败（{type(exc).__name__}）"
@@ -279,6 +293,9 @@ async def dispatch_event_notifications(
     return sent
 
 
+_bg_tasks: set[asyncio.Task[Any]] = set()
+
+
 def notify_event_async(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -291,7 +308,7 @@ def notify_event_async(
     """Fire-and-forget async notification dispatcher so main flows never block."""
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(
+        task = loop.create_task(
             dispatch_event_notifications(
                 session_factory,
                 event_type=event_type,
@@ -301,5 +318,7 @@ def notify_event_async(
                 severity=severity,
             )
         )
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
     except RuntimeError:
         pass

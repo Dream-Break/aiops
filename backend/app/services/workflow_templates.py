@@ -102,7 +102,13 @@ WORKFLOW_TEMPLATES: list[dict[str, Any]] = [
                     "id": "health_branch",
                     "type": "BRANCH_NODE",
                     "position": {"x": 360, "y": 140},
-                    "data": {"label": "2. 退出码健康分支", "field": "exit_code", "operator": "eq", "value": "0"},
+                    "data": {
+                        "label": "2. 退出码健康分支",
+                        "source_node_id": "sys_inspect",
+                        "field": "exit_code",
+                        "operator": "eq",
+                        "expected": "0",
+                    },
                 },
                 {
                     "id": "zbx_metrics",

@@ -152,7 +152,7 @@ export const KnowledgePage: React.FC = () => {
   const handleUploadDoc = async () => {
     try {
       const vals = await uploadForm.validateFields();
-      const raw = uploadFiles[0]?.originFileObj;
+      const raw = uploadFiles[0]?.originFileObj ?? (uploadFiles[0] as unknown as File | undefined);
       if (!raw) {
         message.warning("请先选择 .md / .txt / .pdf / .docx 文件");
         return;
@@ -515,7 +515,16 @@ export const KnowledgePage: React.FC = () => {
               accept=".md,.txt,.pdf,.docx"
               fileList={uploadFiles}
               beforeUpload={(file) => {
-                setUploadFiles([file as unknown as UploadFile]);
+                setUploadFiles([
+                  {
+                    uid: file.uid,
+                    name: file.name,
+                    size: file.size,
+                    type: file.type,
+                    status: "done",
+                    originFileObj: file,
+                  },
+                ]);
                 return false;
               }}
               onRemove={() => setUploadFiles([])}

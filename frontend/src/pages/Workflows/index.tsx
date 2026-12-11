@@ -33,6 +33,7 @@ import "@xyflow/react/dist/style.css";
 import {
   Alert,
   App,
+  AutoComplete,
   Button,
   Card,
   Drawer,
@@ -315,7 +316,14 @@ export const WorkflowsPage: React.FC = () => {
   const handleAddNode = (nodeType: DAGNodeDef["type"]) => {
     if (!isEditable) return;
     const count = rfNodes.length + 1;
-    const id = `${nodeType.toLowerCase().replace("_node", "")}_${count}`;
+    const prefix = nodeType.toLowerCase().replace("_node", "");
+    const existingIds = new Set(rfNodes.map((n) => n.id));
+    let id = `${prefix}_${count}_${Date.now().toString(36).slice(-4)}`;
+    let seq = count;
+    while (existingIds.has(id)) {
+      seq += 1;
+      id = `${prefix}_${seq}_${Date.now().toString(36).slice(-4)}`;
+    }
     const defaultData: Record<string, unknown> =
       nodeType === "SCRIPT_NODE"
         ? { label: `脚本步骤 ${count}`, host_ids: [], params_binding: {}, on_failure: "ABORT" }
@@ -1044,14 +1052,18 @@ export const WorkflowsPage: React.FC = () => {
             />
           </Form.Item>
           <Form.Item name="itsm_ticket_id" label="关联 ITSM 变更单号（涉及 PRD 写变更时必填）">
-            <Select
-              showSearch
+            <AutoComplete
               allowClear
-              placeholder="选择演练变更单（如 CHG20261209001）"
+              placeholder="选择演练变更单或直接输入真实 ITSM 单号（如 CHG20261209001）"
               options={mockTickets.map((t) => ({
                 label: `${t.ticket_no} · [${t.status}] ${t.title}`,
                 value: t.ticket_no,
               }))}
+              filterOption={(inputValue, option) =>
+                String(option?.label ?? option?.value ?? "")
+                  .toLowerCase()
+                  .includes(inputValue.toLowerCase())
+              }
             />
           </Form.Item>
         </Form>

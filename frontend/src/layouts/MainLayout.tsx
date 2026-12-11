@@ -157,11 +157,15 @@ export const MainLayout: React.FC = () => {
           icon: <LinkOutlined />,
           label: "集成中心 / MCP",
         },
-        {
-          key: "/audit",
-          icon: <AuditOutlined />,
-          label: "全量审计中心",
-        },
+        ...(user?.role !== "operator"
+          ? [
+              {
+                key: "/audit",
+                icon: <AuditOutlined />,
+                label: "全量审计中心",
+              },
+            ]
+          : []),
         ...(isAdmin
           ? [
               {

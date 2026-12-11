@@ -11,7 +11,7 @@ from app.core.database import get_db, get_session_factory
 from app.core.security import encrypt_secret, get_current_user, require_roles
 from app.models.asset import EnvTag, Host
 from app.models.execution import ExecutionStatus, ExecutionType, JobExecution, TriggerSource
-from app.models.itsm import ITSMConnector, MockITSMTicket
+from app.models.itsm import ITSMConnector, ITSMConnectorType, MockITSMTicket
 from app.models.script import AccessMode, ScriptStatus, ScriptVersion
 from app.models.user import User, UserRole
 from app.models.workflow import WorkflowStatus, WorkflowTemplate
@@ -30,7 +30,11 @@ from app.schemas.itsm import (
 from app.services.audit_service import record_audit
 from app.services.dag_engine import validate_dag_definition
 from app.services.execution_guard import highest_env_tag, sanitize_input_params
-from app.services.execution_runner import register_running_task, run_workflow_dag_execution
+from app.services.execution_runner import (
+    register_running_task,
+    run_workflow_dag_execution,
+    store_execution_raw_inputs,
+)
 from app.services.executor import UserContext
 from app.services.itsm_adapter import (
     ITSM_PRESET_TEMPLATES,
@@ -39,6 +43,7 @@ from app.services.itsm_adapter import (
     verify_webhook_secret,
 )
 from app.services.mcp.registry import mcp_registry
+from app.services.url_guard import validate_connector_url
 
 router = APIRouter(tags=["itsm"])
 
@@ -92,6 +97,11 @@ async def create_connector(
     dup = (await db.execute(select(ITSMConnector).where(ITSMConnector.name == payload.name.strip()))).scalar_one_or_none()
     if dup is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="ITSM 适配器名称已存在")
+
+    if payload.connector_type != ITSMConnectorType.MOCK_ITSM:
+        ok_url, reason = validate_connector_url(payload.base_url, require_dns_check=False)
+        if not ok_url:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=reason or "ITSM Base URL 未通过 SSRF 校验")
 
     if payload.is_default:
         await db.execute(update(ITSMConnector).values(is_default=False))
@@ -150,10 +160,19 @@ async def update_connector(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ITSM 适配器不存在")
 
     if payload.name is not None:
-        conn.name = payload.name.strip()
+        new_name = payload.name.strip()
+        if new_name != conn.name:
+            dup = (await db.execute(select(ITSMConnector).where(ITSMConnector.name == new_name))).scalar_one_or_none()
+            if dup is not None:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="ITSM 适配器名称已存在")
+        conn.name = new_name
     if payload.connector_type is not None:
         conn.connector_type = payload.connector_type.value
     if payload.base_url is not None:
+        if conn.connector_type != ITSMConnectorType.MOCK_ITSM.value:
+            ok_url, reason = validate_connector_url(payload.base_url, require_dns_check=False)
+            if not ok_url:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=reason or "ITSM Base URL 未通过 SSRF 校验")
         conn.base_url = payload.base_url.strip()
     if payload.field_mapping is not None:
         conn.field_mapping = payload.field_mapping
@@ -556,6 +575,7 @@ async def itsm_webhook_trigger(
         client_ip=_client_ip(request),
     )
     await db.commit()
+    await store_execution_raw_inputs(str(execution.id), payload.inputs)
 
     # Launch DAG execution asynchronously
     task = asyncio.create_task(
@@ -823,6 +843,7 @@ async def itsm_simple_flat_trigger(
         client_ip=_client_ip(request),
     )
     await db.commit()
+    await store_execution_raw_inputs(str(execution.id), parsed_inputs)
 
     task = asyncio.create_task(
         run_workflow_dag_execution(

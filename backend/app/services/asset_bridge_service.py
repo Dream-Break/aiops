@@ -428,6 +428,7 @@ async def _apply_diff_items(
             actor_role=actor_role,
             client_ip=client_ip,
             source="asset_bridge_commit",
+            commit_audit=False,
         )
 
     return created, updated, skipped, conflict

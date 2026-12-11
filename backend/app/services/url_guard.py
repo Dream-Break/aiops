@@ -20,7 +20,7 @@ def _effective_port(parsed) -> int:
     return 443 if parsed.scheme.lower() == "https" else 80
 
 
-def _is_blocked_connector_ip(ip_str: str) -> bool:
+def _is_blocked_connector_ip(ip_str: str, *, allow_loopback: bool = False) -> bool:
     """Reject loopback, link-local (cloud metadata), multicast, reserved, and unspecified IPs.
 
     Enterprise RFC1918 intranet addresses (10/8, 172.16/12, 192.168/16) are permitted for
@@ -35,15 +35,18 @@ def _is_blocked_connector_ip(ip_str: str) -> bool:
         ip = ip.ipv4_mapped
 
     return (
-        ip.is_loopback
+        (ip.is_loopback and not allow_loopback)
         or ip.is_link_local
         or ip.is_multicast
         or ip.is_unspecified
         or ip.is_reserved
+        or str(ip) == "100.100.100.200"
     )
 
 
-def validate_connector_url(url: str, *, require_dns_check: bool = False) -> tuple[bool, str | None]:
+def validate_connector_url(
+    url: str, *, require_dns_check: bool = False, allow_loopback: bool = False
+) -> tuple[bool, str | None]:
     """Validate an external connector or Custom MCP endpoint URL against SSRF & credential leaks."""
     raw = (url or "").strip()
     if not raw:
@@ -61,12 +64,14 @@ def validate_connector_url(url: str, *, require_dns_check: bool = False) -> tupl
         return False, "安全拦截：禁止在 URL 中内嵌用户名或密码明文"
 
     host_lower = parsed.hostname.lower().rstrip(".")
-    if host_lower in BLOCKED_HOSTNAMES:
-        return False, f"SSRF 防护拦截：禁止访问本地回环或云元数据主机 ({host_lower})"
+    loopback_names = {"localhost", "localhost.localdomain"}
+    if host_lower in BLOCKED_HOSTNAMES or host_lower.endswith(".localhost"):
+        if not (allow_loopback and (host_lower in loopback_names or host_lower.endswith(".localhost"))):
+            return False, f"SSRF 防护拦截：禁止访问本地回环或云元数据主机 ({host_lower})"
 
     try:
         ipaddress.ip_address(host_lower)
-        if _is_blocked_connector_ip(host_lower):
+        if _is_blocked_connector_ip(host_lower, allow_loopback=allow_loopback):
             return False, f"SSRF 防护拦截：禁止连接回环、链路本地/云元数据或保留 IP ({host_lower})"
         return True, None
     except ValueError:
@@ -76,7 +81,7 @@ def validate_connector_url(url: str, *, require_dns_check: bool = False) -> tupl
         try:
             infos = socket.getaddrinfo(host_lower, _effective_port(parsed), type=socket.SOCK_STREAM)
             resolved_ips = {info[4][0] for info in infos if info[4]}
-            if not resolved_ips or any(_is_blocked_connector_ip(ip) for ip in resolved_ips):
+            if not resolved_ips or any(_is_blocked_connector_ip(ip, allow_loopback=allow_loopback) for ip in resolved_ips):
                 return False, f"SSRF 防护拦截：域名 {host_lower} 解析指向回环或云元数据保留地址"
         except OSError:
             return False, f"SSRF 防护拦截：连接器域名 {host_lower} 无法安全解析"

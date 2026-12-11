@@ -90,6 +90,7 @@ async def create_terminal_ticket(
         host_id=str(host.id),
         user_id=str(current_user.id),
         username=current_user.username,
+        role=current_user.role,
         client_ip=ip,
         confirm_prd_access=payload.confirm_prd_access,
     )
@@ -106,10 +107,12 @@ async def create_terminal_ticket(
 async def list_terminal_sessions(
     host_id: uuid.UUID | None = Query(default=None),
     limit: int = Query(default=30, ge=1, le=100),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[TerminalSessionOut]:
     stmt = select(TerminalSession)
+    if current_user.role == UserRole.OPERATOR.value:
+        stmt = stmt.where(TerminalSession.user_id == current_user.id)
     if host_id is not None:
         stmt = stmt.where(TerminalSession.host_id == host_id)
     rows = (await db.execute(stmt.order_by(TerminalSession.started_at.desc()).limit(limit))).scalars().all()
@@ -159,7 +162,7 @@ async def webssh_terminal_websocket(
                 UserContext(
                     user_id=str(actor_uuid),
                     username=str(ticket_data.get("username") or "unknown"),
-                    role="operator",
+                    role=str(ticket_data.get("role") or "operator"),
                 ),
             )
         except CredentialResolutionError:
@@ -245,7 +248,7 @@ async def webssh_terminal_websocket(
                     if ftype != "input":
                         continue
                     data = str(frame.get("data") or "")
-                    for kind, payload in tracker.feed_input(data):
+                    for kind, payload, suppress_history in tracker.feed_input(data):
                         if kind == "forward":
                             proc.stdin.write(payload)
                         elif kind == "command":
@@ -322,23 +325,24 @@ async def webssh_terminal_websocket(
                                     )
                                 )
                             else:
-                                command_count += 1
-                                command_history.append(
-                                    {
-                                        "ts": ts_iso,
-                                        "command": check["safe_cmd"],
-                                        "blocked": False,
-                                    }
-                                )
                                 proc.stdin.write("\r")
-                                async with session_factory() as adb:
-                                    ts_live = (
-                                        await adb.execute(select(TerminalSession).where(TerminalSession.id == session_id))
-                                    ).scalar_one_or_none()
-                                    if ts_live is not None:
-                                        ts_live.command_count = command_count
-                                        ts_live.command_history = list(command_history[-500:])
-                                        await adb.commit()
+                                if not suppress_history:
+                                    command_count += 1
+                                    command_history.append(
+                                        {
+                                            "ts": ts_iso,
+                                            "command": check["safe_cmd"],
+                                            "blocked": False,
+                                        }
+                                    )
+                                    async with session_factory() as adb:
+                                        ts_live = (
+                                            await adb.execute(select(TerminalSession).where(TerminalSession.id == session_id))
+                                        ).scalar_one_or_none()
+                                        if ts_live is not None:
+                                            ts_live.command_count = command_count
+                                            ts_live.command_history = list(command_history[-500:])
+                                            await adb.commit()
 
             tasks = [
                 asyncio.create_task(_pump_ssh_stream(proc.stdout)),

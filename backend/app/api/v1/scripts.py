@@ -17,6 +17,7 @@ from app.models.execution import (
     JobExecution,
     TriggerSource,
 )
+from app.models.schedule import ScheduledJob
 from app.models.script import (
     AccessMode,
     ScriptAsset,
@@ -460,6 +461,19 @@ async def delete_script_asset(
             status_code=status.HTTP_409_CONFLICT,
             detail="该脚本存在已定稿（PUBLISHED）版本，不可物理删除，请先执行废弃操作",
         )
+    version_ids = [v.id for v in asset.versions]
+    if version_ids:
+        has_exec = (
+            await db.execute(select(JobExecution.id).where(JobExecution.script_version_id.in_(version_ids)).limit(1))
+        ).scalar_one_or_none()
+        has_sched = (
+            await db.execute(select(ScheduledJob.id).where(ScheduledJob.script_version_id.in_(version_ids)).limit(1))
+        ).scalar_one_or_none()
+        if has_exec is not None or has_sched is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该脚本版本已被历史执行记录或定时任务引用，不可直接删除",
+            )
     asset_name = asset.name
     await db.delete(asset)
     await record_audit(

@@ -441,6 +441,15 @@ async def delete_kb_document(
     doc = (await db.execute(select(KnowledgeDocument).where(KnowledgeDocument.id == doc_id))).scalar_one_or_none()
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识文档不存在")
+    kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == doc.kb_id))).scalar_one_or_none()
+    if kb is not None and kb.is_builtin and current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="内置标准知识库文档仅限系统管理员删除")
+    if (
+        doc.status == KnowledgeDocStatus.PUBLISHED.value
+        and current_user.role == UserRole.OPERATOR.value
+        and doc.created_by != current_user.id
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权删除其他成员已发布的知识文档")
     title = doc.title
     await db.delete(doc)
     await record_audit(

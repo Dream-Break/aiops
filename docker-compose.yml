@@ -64,6 +64,8 @@ services:
       ENABLE_DEMO_SEED: ${ENABLE_DEMO_SEED:-false}
       ENABLE_METRIC_SAMPLER: ${ENABLE_METRIC_SAMPLER:-true}
       ENABLE_SCHEDULER: ${ENABLE_SCHEDULER:-true}
+      PUBLIC_PORTAL_URL: ${PUBLIC_PORTAL_URL:-}
+      EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-}
       DEMO_SSH_USER: ${DEMO_SSH_USER:-opsadmin}
       DEMO_SSH_PASSWORD: ${DEMO_SSH_PASSWORD:-OpsDemo!2026}
     depends_on:
@@ -73,7 +75,7 @@ services:
         condition: service_healthy
     networks:
       - aiops-net
-    mem_limit: 512m
+    mem_limit: 768m
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)\""]
       interval: 10s

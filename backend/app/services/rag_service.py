@@ -233,6 +233,7 @@ async def try_embed_texts(db: AsyncSession, texts: list[str]) -> list[list[float
     provider = await _get_active_provider(db)
     if provider is None:
         return None
+    client = None
     try:
         client = AsyncOpenAI(
             base_url=provider.base_url.rstrip("/"),
@@ -246,6 +247,12 @@ async def try_embed_texts(db: AsyncSession, texts: list[str]) -> list[list[float
     except Exception as exc:
         logger.debug("Optional embedding skipped (%s), falling back to keyword mode", type(exc).__name__)
         return None
+    finally:
+        if client is not None and hasattr(client, "close"):
+            try:
+                await client.close()
+            except Exception:
+                pass
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
