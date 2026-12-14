@@ -24,19 +24,18 @@ _prev_net_counters: dict[str, tuple[float, float, float]] = {}
 
 # Single-line strictly read-only Linux metric probe reading /proc + df (LC_ALL=C prevents locale decimal commas)
 LINUX_METRIC_SAMPLE_CMD = (
-    "LC_ALL=C sh -c '"
+    "export LC_ALL=C; "
     "read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat; "
     "sleep 0.2; "
     "read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat; "
     "tot=$(( (u2+n2+s2+i2+w2+q2+sq2) - (u1+n1+s1+i1+w1+q1+sq1) )); "
     "idle=$(( (i2+w2) - (i1+w1) )); "
-    "cpu=$(awk -v t=\"$tot\" -v id=\"$idle\" '\''BEGIN{if(t>0) printf \"%.1f\", (t-id)*100/t; else print \"0.0\"}'\''); "
-    "mem=$(awk '\''/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END{avail=(a>0?a:f); if(t>0) printf \"%.1f\", (t-avail)*100/t; else print \"0.0\"}'\'' /proc/meminfo); "
-    "disk=$(df -P / | awk '\''NR==2{gsub(/%/,\"\",$5); print $5}'\''); "
-    "load=$(awk '\''{print $1}'\'' /proc/loadavg); "
-    "net=$(awk -F: '\''NR>2 && $1 !~ /lo/{split($2,a,\" \"); rx+=a[1]; tx+=a[9]} END{printf \"%.1f %.1f\", rx/1024, tx/1024}'\'' /proc/net/dev); "
+    "cpu=$(awk -v t=\"$tot\" -v id=\"$idle\" 'BEGIN{if(t>0) printf \"%.1f\", (t-id)*100/t; else print \"0.0\"}'); "
+    "mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END{avail=(a>0?a:f); if(t>0) printf \"%.1f\", (t-avail)*100/t; else print \"0.0\"}' /proc/meminfo); "
+    "disk=$(df -P / | awk 'NR==2{gsub(/%/,\"\",$5); print $5}'); "
+    "load=$(awk '{print $1}' /proc/loadavg); "
+    "net=$(awk -F: 'NR>2 && $1 !~ /lo/{split($2,a,\" \"); rx+=a[1]; tx+=a[9]} END{printf \"%.1f %.1f\", rx/1024, tx/1024}' /proc/net/dev); "
     "echo \"CPU=${cpu} MEM=${mem} DISK=${disk} LOAD=${load} NET=${net}\""
-    "'"
 )
 
 _METRIC_LINE_RE = re.compile(

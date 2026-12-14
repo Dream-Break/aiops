@@ -188,6 +188,13 @@ async def test_metric_sampler_auto_offline_recovery_and_net_rate(test_session_fa
     assert s2.net_tx_kb == pytest.approx(20.0)  # (2200 - 2000) / 10s
 
 
+def test_linux_metric_sample_cmd_shell_quoting_valid():
+    cmd = metric_sampler.LINUX_METRIC_SAMPLE_CMD
+    assert "'''" not in cmd
+    assert "export LC_ALL=C;" in cmd
+    assert cmd.count("'") % 2 == 0
+
+
 @pytest.mark.asyncio
 async def test_health_exposes_demo_mode_flag(client):
     resp = await client.get("/api/v1/health")
