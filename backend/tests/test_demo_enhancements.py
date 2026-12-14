@@ -202,3 +202,55 @@ async def test_health_exposes_demo_mode_flag(client):
     data = resp.json()
     assert data["sprint"] == "V2.0-B"
     assert isinstance(data.get("demo_mode"), bool)
+
+
+def test_copilot_openai_tools_unique_names_and_prefer_live_connector():
+    from app.services.copilot_service import _build_openai_tool_bindings
+
+    catalog_mixed = [
+        {
+            "tool_id": "prometheus.query_instant",
+            "connector_id": "demo-conn",
+            "connector_name": "demo-prometheus-k8s",
+            "connection_mode": "demo_mock",
+            "description": "demo",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "tool_id": "prometheus.query_instant",
+            "connector_id": "live-conn",
+            "connector_name": "live-prometheus-131",
+            "connection_mode": "live",
+            "description": "live",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+    ]
+    tools, bindings = _build_openai_tool_bindings(catalog_mixed)
+    assert len(tools) == 1
+    assert tools[0]["function"]["name"] == "prometheus__query_instant"
+    assert bindings["prometheus__query_instant"]["connector_id"] == "live-conn"
+
+    catalog_two_live = [
+        {
+            "tool_id": "prometheus.query_instant",
+            "connector_id": "live-conn-1",
+            "connector_name": "live-prom-1",
+            "connection_mode": "live",
+            "description": "live1",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "tool_id": "prometheus.query_instant",
+            "connector_id": "live-conn-2",
+            "connector_name": "live-prom-2",
+            "connection_mode": "live",
+            "description": "live2",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+    ]
+    tools2, bindings2 = _build_openai_tool_bindings(catalog_two_live)
+    names2 = [t["function"]["name"] for t in tools2]
+    assert len(names2) == 2
+    assert len(set(names2)) == 2
+    assert all(len(n) <= 64 for n in names2)
+    assert {b["connector_id"] for b in bindings2.values()} == {"live-conn-1", "live-conn-2"}

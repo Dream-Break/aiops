@@ -275,11 +275,34 @@ async def _build_dual_track_action_cards(
     return cards
 
 
-def _to_openai_tools(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _build_openai_tool_bindings(
+    catalog: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Deduplicate multi-connector tools (preferring live over demo_mock) and keep names <= 64 chars."""
+    live_tool_ids = {
+        str(it["tool_id"])
+        for it in catalog
+        if str(it.get("connection_mode") or "").lower() == "live"
+    }
+    ordered = sorted(
+        catalog,
+        key=lambda it: 0 if str(it.get("connection_mode") or "").lower() == "live" else 1,
+    )
     tools_out: list[dict[str, Any]] = []
-    for item in catalog:
-        # OpenAI function names only allow [a-zA-Z0-9_-]
-        fn_name = re.sub(r"[^a-zA-Z0-9_-]", "__", str(item["tool_id"]))
+    fn_to_tool: dict[str, dict[str, Any]] = {}
+    for item in ordered:
+        tid = str(item["tool_id"])
+        mode_str = str(item.get("connection_mode") or "").lower()
+        if mode_str == "demo_mock" and tid in live_tool_ids:
+            continue
+        # OpenAI function names only allow [a-zA-Z0-9_-] and max 64 chars
+        base_fn = re.sub(r"[^a-zA-Z0-9_-]", "__", tid)[:64]
+        fn_name = base_fn
+        idx = 2
+        while fn_name in fn_to_tool:
+            fn_name = f"{base_fn[:58]}__{idx}"
+            idx += 1
+        fn_to_tool[fn_name] = item
         tools_out.append(
             {
                 "type": "function",
@@ -290,7 +313,11 @@ def _to_openai_tools(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 },
             }
         )
-    return tools_out
+    return tools_out, fn_to_tool
+
+
+def _to_openai_tools(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return _build_openai_tool_bindings(catalog)[0]
 
 
 async def _resolve_session_agent(db: AsyncSession, session: AIChatSession) -> AIAgent | None:
@@ -545,10 +572,7 @@ async def run_copilot_turn(
     llm_cards: list[dict[str, Any]] | None = None
 
     if provider is not None:
-        openai_tools = _to_openai_tools(catalog)
-        fn_to_tool = {
-            re.sub(r"[^a-zA-Z0-9_-]", "__", str(item["tool_id"])): item for item in catalog
-        }
+        openai_tools, fn_to_tool = _build_openai_tool_bindings(catalog)
         history_rows = list(
             (
                 await db.execute(
@@ -833,10 +857,7 @@ async def stream_copilot_turn(
     streamed_from_llm = False
 
     if provider is not None:
-        openai_tools = _to_openai_tools(catalog)
-        fn_to_tool = {
-            re.sub(r"[^a-zA-Z0-9_-]", "__", str(item["tool_id"])): item for item in catalog
-        }
+        openai_tools, fn_to_tool = _build_openai_tool_bindings(catalog)
         history_rows = list(
             (
                 await db.execute(

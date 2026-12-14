@@ -703,6 +703,7 @@ class ReadOnlyToolDispatcher:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"未找到可用且已启用的 MCP 连接器（tool_id={tool_id}）",
                 )
+            candidates.sort(key=lambda c: (0 if str(c.connection_mode or "").lower() == "live" else 1, c.created_at))
             conn = candidates[0]
             conn, tool_meta = await mcp_registry.resolve_tool_permission(
                 db, connector_id=conn.id, tool_name=tool_name
