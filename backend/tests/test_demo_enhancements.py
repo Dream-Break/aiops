@@ -254,3 +254,81 @@ def test_copilot_openai_tools_unique_names_and_prefer_live_connector():
     assert len(set(names2)) == 2
     assert all(len(n) <= 64 for n in names2)
     assert {b["connector_id"] for b in bindings2.values()} == {"live-conn-1", "live-conn-2"}
+
+
+@pytest.mark.asyncio
+async def test_copilot_tool_loop_never_leaves_orphaned_tool_call_ids_and_strips_dsml(test_session_factory, monkeypatch):
+    from app.core.security import hash_password
+    from app.models.copilot import AIChatSession, ChatContextType
+    from app.models.llm import LLMProvider
+    from app.models.user import User, UserRole
+    from app.services import copilot_service
+
+    assert copilot_service._strip_dsml_artifacts("结论如下\n<｜DSML｜ calls><｜DSML｜ invoke/>") == "结论如下"
+
+    async with test_session_factory() as db:
+        user = User(username="dsml-admin", display_name="DSML Admin", password_hash=hash_password("Pass!1234"), role=UserRole.ADMIN.value)
+        db.add(user)
+        await db.flush()
+        c, n = encrypt_secret("sk-fake-test")
+        prov = LLMProvider(
+            name="fake-deepseek",
+            base_url="https://api.deepseek.com",
+            model_name="deepseek-flash",
+            api_key_ciphertext=c,
+            api_key_nonce=n,
+            is_default=True,
+            enabled=True,
+        )
+        db.add(prov)
+        sess = AIChatSession(title="orphan test", context_type=ChatContextType.GENERAL.value, user_id=user.id)
+        db.add(sess)
+        await db.commit()
+        await db.refresh(user)
+        await db.refresh(sess)
+
+        captured_calls = []
+
+        class _FakeCompletions:
+            async def create(self, **kwargs):
+                captured_calls.append(kwargs)
+                if len(captured_calls) == 1:
+                    tcalls = [
+                        SimpleNamespace(id=f"call_{i}", function=SimpleNamespace(name="platform__search_hosts", arguments="{}"))
+                        for i in range(8)
+                    ]
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=tcalls))])
+                if kwargs.get("stream"):
+                    async def _gen():
+                        yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="诊断总结完成"))])
+                        yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="\n<｜DSML｜ calls>"))])
+                    return _gen()
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="诊断总结完成\n<｜DSML｜ calls>", tool_calls=[]))])
+
+        class _FakeOpenAI:
+            def __init__(self, **kwargs):
+                self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+            async def close(self):
+                return None
+
+        monkeypatch.setattr(copilot_service, "AsyncOpenAI", _FakeOpenAI)
+
+        frames = []
+        async for frame in copilot_service.stream_copilot_turn(
+            db, session=sess, user_message="检查主机状态", actor=user
+        ):
+            frames.append(frame)
+
+        assert len(captured_calls) == 2
+        final_call = captured_calls[1]
+        assert final_call.get("tool_choice") == "none"
+        msgs = final_call["messages"]
+        assistant_tc_ids = [
+            tc["id"] for m in msgs if m.get("role") == "assistant" for tc in (m.get("tool_calls") or [])
+        ]
+        tool_reply_ids = [m["tool_call_id"] for m in msgs if m.get("role") == "tool"]
+        assert len(assistant_tc_ids) == copilot_service.MAX_AGENT_STEPS
+        assert assistant_tc_ids == tool_reply_ids
+        assert any('event: done' in f and '"mode": "llm"' in f for f in frames)
+        assert not any("DSML" in f for f in frames if "event: token" in f)

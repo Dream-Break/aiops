@@ -316,6 +316,17 @@ def _build_openai_tool_bindings(
     return tools_out, fn_to_tool
 
 
+_DSML_RE = re.compile(r"<[|｜]+DSML[|｜]+[\s\S]*$")
+_CLOSING_SUMMARY_PROMPT = (
+    "只读工具信息采集已全部结束。请勿再发起任何工具调用，严禁输出任何 XML/DSML 调用标签；"
+    "请立即基于上述已获取的真实工具证据和企业知识库 SOP，输出完整清晰的中文 Markdown 根因诊断报告与安全处置建议。"
+)
+
+
+def _strip_dsml_artifacts(text: str) -> str:
+    return _DSML_RE.sub("", text or "").strip()
+
+
 def _to_openai_tools(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _build_openai_tool_bindings(catalog)[0]
 
@@ -636,6 +647,7 @@ async def run_copilot_turn(
                     final_raw = choice_msg.content or ""
                     break
 
+                tcalls = list(tcalls)[: max(1, MAX_AGENT_STEPS - steps)]
                 messages.append(
                     {
                         "role": "assistant",
@@ -651,8 +663,6 @@ async def run_copilot_turn(
                     }
                 )
                 for tc in tcalls:
-                    if steps >= MAX_AGENT_STEPS:
-                        break
                     steps += 1
                     meta = fn_to_tool.get(tc.function.name)
                     real_tool_id = meta["tool_id"] if meta else tc.function.name.replace("__", ".")
@@ -705,18 +715,24 @@ async def run_copilot_turn(
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_msg_content})
 
             if not final_raw and steps >= MAX_AGENT_STEPS:
-                final_resp = await client.chat.completions.create(
-                    model=provider.model_name,
-                    messages=messages,
-                    temperature=0.1,
-                )
+                messages.append({"role": "user", "content": _CLOSING_SUMMARY_PROMPT})
+                final_kwargs: dict[str, Any] = {
+                    "model": provider.model_name,
+                    "messages": messages,
+                    "temperature": 0.1,
+                }
+                if openai_tools:
+                    final_kwargs["tools"] = openai_tools
+                    final_kwargs["tool_choice"] = "none"
+                final_resp = await client.chat.completions.create(**final_kwargs)
                 final_raw = final_resp.choices[0].message.content or ""
 
+            final_raw = _strip_dsml_artifacts(final_raw)
             try:
                 parsed_final = _extract_json_object(final_raw)
-                assistant_text = str(parsed_final.get("answer_markdown") or final_raw).strip()
+                assistant_text = _strip_dsml_artifacts(str(parsed_final.get("answer_markdown") or final_raw))
             except Exception:
-                assistant_text = final_raw.strip()
+                assistant_text = final_raw
 
             if not assistant_text:
                 raise ValueError("Empty assistant response from LLM")
@@ -921,6 +937,7 @@ async def stream_copilot_turn(
                     direct_reply = choice_msg.content or ""
                     break
 
+                tcalls = list(tcalls)[: max(1, MAX_AGENT_STEPS - steps)]
                 messages.append(
                     {
                         "role": "assistant",
@@ -936,8 +953,6 @@ async def stream_copilot_turn(
                     }
                 )
                 for tc in tcalls:
-                    if steps >= MAX_AGENT_STEPS:
-                        break
                     steps += 1
                     meta = fn_to_tool.get(tc.function.name)
                     real_tool_id = meta["tool_id"] if meta else tc.function.name.replace("__", ".")
@@ -1015,26 +1030,45 @@ async def stream_copilot_turn(
 
             chunks: list[str] = []
             if direct_reply:
+                direct_reply = _strip_dsml_artifacts(direct_reply)
                 for idx in range(0, len(direct_reply), 24):
                     delta = direct_reply[idx : idx + 24]
                     chunks.append(delta)
                     yield _sse_frame("token", {"delta": delta})
             else:
-                stream_resp = await client.chat.completions.create(
-                    model=provider.model_name,
-                    messages=messages,
-                    temperature=0.1,
-                    stream=True,
-                )
+                messages.append({"role": "user", "content": _CLOSING_SUMMARY_PROMPT})
+                stream_kwargs: dict[str, Any] = {
+                    "model": provider.model_name,
+                    "messages": messages,
+                    "temperature": 0.1,
+                    "stream": True,
+                }
+                if openai_tools:
+                    stream_kwargs["tools"] = openai_tools
+                    stream_kwargs["tool_choice"] = "none"
+                stream_resp = await client.chat.completions.create(**stream_kwargs)
+                dsml_cut = False
                 async for part in stream_resp:
                     delta = ""
                     if getattr(part, "choices", None):
                         delta = getattr(part.choices[0].delta, "content", None) or ""
-                    if delta:
-                        chunks.append(delta)
+                    if not delta or dsml_cut:
+                        continue
+                    prev_len = sum(len(c) for c in chunks)
+                    chunks.append(delta)
+                    combined_now = "".join(chunks)
+                    m_dsml = _DSML_RE.search(combined_now)
+                    if m_dsml:
+                        dsml_cut = True
+                        clean_prefix_delta = combined_now[prev_len : m_dsml.start()]
+                        if clean_prefix_delta:
+                            yield _sse_frame("token", {"delta": clean_prefix_delta})
+                    elif "<｜DSML" not in combined_now and "<|DSML" not in combined_now:
                         yield _sse_frame("token", {"delta": delta})
+                    else:
+                        dsml_cut = True
 
-            assistant_text = "".join(chunks).strip()
+            assistant_text = _strip_dsml_artifacts("".join(chunks))
             if not assistant_text:
                 raise ValueError("Empty streaming response from LLM")
             mode = "llm"
