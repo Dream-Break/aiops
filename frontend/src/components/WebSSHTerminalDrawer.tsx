@@ -76,6 +76,7 @@ export const WebSSHTerminalDrawer: React.FC<WebSSHTerminalDrawerProps> = ({
     }
 
     let cancelled = false;
+    let fitTimer: number | null = null;
     const startSession = async () => {
       setConnecting(true);
       setStatusLabel("connecting");
@@ -177,6 +178,7 @@ export const WebSSHTerminalDrawer: React.FC<WebSSHTerminalDrawerProps> = ({
         };
         resizeHandlerRef.current = handleResize;
         window.addEventListener("resize", handleResize);
+        fitTimer = window.setTimeout(handleResize, 320);
       } catch (err) {
         message.error(getErrorMessage(err, "申请 WebSSH 终端会话失败"));
         setStatusLabel("closed");
@@ -188,6 +190,10 @@ export const WebSSHTerminalDrawer: React.FC<WebSSHTerminalDrawerProps> = ({
     void startSession();
     return () => {
       cancelled = true;
+      if (fitTimer !== null) {
+        window.clearTimeout(fitTimer);
+        fitTimer = null;
+      }
       cleanupConnection();
     };
   }, [open, host?.id, prdConfirmed]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -225,6 +231,7 @@ export const WebSSHTerminalDrawer: React.FC<WebSSHTerminalDrawerProps> = ({
       <Drawer
         open={open && !prdConfirmOpen}
         onClose={onClose}
+        keyboard={false}
         width="76%"
         title={
           <Space size={10}>
@@ -266,6 +273,7 @@ export const WebSSHTerminalDrawer: React.FC<WebSSHTerminalDrawerProps> = ({
 
         <div
           ref={termContainerRef}
+          onClick={() => termRef.current?.focus()}
           style={{
             flex: 1,
             minHeight: 480,
